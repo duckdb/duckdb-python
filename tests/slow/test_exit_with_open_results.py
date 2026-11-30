@@ -135,6 +135,28 @@ OPEN_RESULT_CASES = [
 ]
 
 
+FAILED_FETCHES = {
+    "dbapi_fetch": """
+        con.execute("SELECT * FROM range(1_000_000)")
+        con.fetchone()
+        con.interrupt()
+        try:
+            con.fetchall()
+        except duckdb.InterruptException:
+            print("FETCH_FAILED", flush=True)
+    """,
+    "arrow_reader": """
+        failed = con.sql("SELECT * FROM range(10_000_000) t(i)").to_arrow_reader(1000)
+        failed.read_next_batch()
+        con.interrupt()
+        try:
+            failed.read_all()
+        except OSError:
+            print("FETCH_FAILED", flush=True)
+    """,
+}
+
+
 class TestOpenResultAtExit:
     @pytest.mark.parametrize("body", OPEN_RESULT_CASES)
     def test_exits_with_an_open_result_over_an_object_column(self, body: str) -> None:
@@ -185,30 +207,130 @@ class TestOpenResultAtExit:
     def test_a_sort_left_open_by_the_main_thread_is_interrupted_before_its_close(self) -> None:
         # Its workers check the interrupt and not the cancel, so without the interrupt the close waits for the sort
         body = """
+        import threading
         import time
 
         query = "SELECT * FROM range(3) t(i) UNION ALL (SELECT i FROM range(100_000_000) t(i) ORDER BY hash(i))"
+
+        def stop(con, ran_long):
+            ran_long.set()
+            con.interrupt()
+
         for _ in range(5):
             con = duckdb.connect(config={"threads": 4, "memory_limit": "2GB"})
             con.execute("SET enable_progress_bar = false")
-            started = time.time()
-            con.execute(query)
-            print("FIRST", con.fetchone(), flush=True)
-            # A slow first row means the fetching thread ran the sort itself and left nothing to interrupt
-            if time.time() - started < 1:
+            # The sort's scan is one task, and when the fetching thread takes it before a worker does, the first row
+            # waits for the whole sort and leaves nothing to interrupt; the timer ends such an attempt early
+            ran_long = threading.Event()
+            timer = threading.Timer(2, stop, args=(con, ran_long))
+            timer.start()
+            try:
+                con.execute(query)
+                print("FIRST", con.fetchone(), flush=True)
+            except duckdb.InterruptException:
+                if not ran_long.is_set():
+                    raise
+            timer.cancel()
+            # A timer that fired before the cancel finishes its interrupt before the attempt is judged
+            timer.join()
+            if not ran_long.is_set():
                 print("WORKERS_SORT", flush=True)
                 break
+            con.interrupt()
             con.close()
+        else:
+            print("FETCHING_THREAD_SORTED", flush=True)
+            raise SystemExit(0)
         # Lets the engine workers take up the sort before the main thread returns
         time.sleep(1)
         print("MAIN_RETURNS", time.time(), flush=True)
         """
         proc = _run(body, head="import duckdb\n", timeout=120)
         exited = time.time()
+        if "FETCHING_THREAD_SORTED" in proc.stdout.splitlines():
+            _assert_exit(proc, body_done=False)
+            pytest.skip("the fetching thread ran the sort itself in every attempt, so no worker sorted at the exit")
         _assert_exit(proc)
         assert "WORKERS_SORT" in proc.stdout.splitlines(), proc.stdout
         returned = next(float(line.split()[1]) for line in proc.stdout.splitlines() if line.startswith("MAIN_RETURNS"))
         assert exited - returned < 2.5, f"exit took {exited - returned:.1f} s after the main thread"
+
+    @pytest.mark.skipif(importlib.util.find_spec("pyarrow") is None, reason="needs pyarrow")
+    @pytest.mark.parametrize("failed_fetch", list(FAILED_FETCHES))
+    def test_a_sort_left_open_beside_a_failed_fetch_of_its_connection_is_interrupted_before_its_close(
+        self, failed_fetch: str
+    ) -> None:
+        # A fetch that fails while streaming must end its result: one left counted as running gives the hook two
+        # results of one connection, and the second closes after the first cleared the interrupt. The order the hook
+        # meets them in follows the registry's hash layout, which Python cannot choose; the cursor counts change that
+        # layout, so both orders occur.
+        body = """
+        import threading
+        import time
+
+        # A sort key slow to compute keeps the workers from seeing an interrupt that is set only for a moment
+        query = (
+            "SELECT * FROM range(3) t(i) UNION ALL "
+            "(SELECT i FROM range(20_000_000) t(i) ORDER BY hash(repeat(i::VARCHAR, 200)))"
+        )
+
+        def stop(con, ran_long):
+            ran_long.set()
+            con.interrupt()
+
+        for _ in range(5):
+            con = duckdb.connect(config={{"threads": 4, "memory_limit": "2GB"}})
+            con.execute("SET enable_progress_bar = false")
+{failed_fetch}
+            # The sort's scan is one task, and when the fetching thread takes it before a worker does, the first batch
+            # waits for the whole sort and leaves nothing to interrupt; the timer ends such an attempt early
+            ran_long = threading.Event()
+            timer = threading.Timer(2, stop, args=(con, ran_long))
+            timer.start()
+            try:
+                reader = con.sql(query).to_arrow_reader(1)
+                reader.read_next_batch()
+            except (duckdb.InterruptException, OSError):
+                # Every failure of an Arrow read arrives as an OSError, so only the timer's own means a slow attempt
+                if not ran_long.is_set():
+                    raise
+            timer.cancel()
+            # A timer that fired before the cancel finishes its interrupt before the attempt is judged
+            timer.join()
+            if not ran_long.is_set():
+                print("WORKERS_SORT", flush=True)
+                break
+            con.interrupt()
+            con.close()
+        else:
+            print("FETCHING_THREAD_SORTED", flush=True)
+            raise SystemExit(0)
+        cursors = []
+        for _ in range({cursors}):
+            cursor = con.cursor()
+            cursor.execute("SELECT 1")
+            cursors.append(cursor)
+        time.sleep(1)
+        print("MAIN_RETURNS", time.time(), flush=True)
+        """
+        step = textwrap.indent(textwrap.dedent(FAILED_FETCHES[failed_fetch]).strip("\n"), " " * 12)
+        waits = {}
+        for cursors in range(10, 28, 2):
+            proc = _run(body.format(cursors=cursors, failed_fetch=step), head="import duckdb\n", timeout=120)
+            exited = time.time()
+            lines = proc.stdout.splitlines()
+            if "FETCHING_THREAD_SORTED" in lines:
+                _assert_exit(proc, body_done=False)
+                continue
+            _assert_exit(proc)
+            assert "FETCH_FAILED" in lines, proc.stdout
+            assert "WORKERS_SORT" in lines, proc.stdout
+            returned = next(float(line.split()[1]) for line in lines if line.startswith("MAIN_RETURNS"))
+            waits[cursors] = round(exited - returned, 1)
+        if not waits:
+            pytest.skip("the fetching thread ran the sort itself in every attempt, so no worker sorted at the exit")
+        slow = {cursors: wait for cursors, wait in waits.items() if wait >= 2.5}
+        assert not slow, f"seconds from the main thread's return to the exit, by cursor count: {slow}"
 
 
 NEEDS_FIFO = pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
