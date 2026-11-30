@@ -801,6 +801,10 @@ nb::object PythonObject::FromValue(const Value &val, const LogicalType &type,
 				auto value = PythonObject::FromValue(struct_children[1], val_type, client_properties);
 				py_struct[std::move(key)] = std::move(value);
 			}
+			if (py_struct.size() != list_values.size()) {
+				throw ConversionException("Cannot convert MAP to a Python dict because distinct keys compare equal. "
+				                          "Use map_entries() to fetch the entries as a list.");
+			}
 		} else {
 			nb::list keys;
 			nb::list values;
