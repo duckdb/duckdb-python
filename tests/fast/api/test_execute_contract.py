@@ -1,4 +1,5 @@
 import gc
+import importlib.metadata
 import importlib.util
 import re
 import subprocess
@@ -8,6 +9,7 @@ import threading
 import time
 
 import pytest
+from packaging.version import Version
 
 import duckdb
 from duckdb.sqltypes import BIGINT
@@ -25,6 +27,7 @@ INSIDE_A_QUERY = "inside a query cannot use"
 REFUSED = f"{OPEN_RESULT}|{BUSY}"
 
 needs_polars = pytest.mark.skipif(importlib.util.find_spec("polars") is None, reason="polars not installed")
+POLARS_VERSION = Version(importlib.metadata.version("polars")) if importlib.util.find_spec("polars") else None
 needs_pandas = pytest.mark.skipif(importlib.util.find_spec("pandas") is None, reason="pandas not installed")
 needs_pyarrow = pytest.mark.skipif(importlib.util.find_spec("pyarrow") is None, reason="pyarrow not installed")
 
@@ -477,6 +480,11 @@ class TestOpenResultIsExclusive:
 
     @needs_polars
     @needs_pyarrow
+    @pytest.mark.skipif(
+        Version("2.2.0") == POLARS_VERSION,
+        reason="polars 2.2.0 returns from a failed collect() while a source it started is still running, so the "
+        "connection is still held",
+    )
     def test_joining_two_lazy_polars_frames_of_one_connection_settles(self, con):
         con.execute("CREATE TABLE a AS SELECT range::INT AS k FROM range(5)")
         con.execute("CREATE TABLE b AS SELECT range::INT AS k FROM range(3)")
