@@ -52,6 +52,8 @@ struct DuckDBPyModuleState {
 	std::shared_ptr<PythonImportCache> import_cache;
 	//! The single-use Arrow readers that have handed out their stream, by identity and held weakly
 	unique_ptr<PyObjectHolder> consumed_arrow_readers;
+	//! The DuckDB type id of each of numpy's own scalar classes converted so far; only Cleanup clears it
+	unique_ptr<PyObjectHolder> numpy_scalar_types;
 	//! Held rather than imported on use, since an import fails once the package has left sys.modules
 	unique_ptr<PyObjectHolder> arrow_sources_adapt;
 	unique_ptr<PyObjectHolder> arrow_sources_nodes;
@@ -209,9 +211,10 @@ void DuckDBPyConnection::DetectEnvironment() {
 	int minor = nb::cast<int>(version_info.attr("minor"));
 	GetModuleState().formatted_python_version = std::to_string(major) + "." + std::to_string(minor);
 
-	// If __main__ does not have a __file__ attribute, we are in interactive mode
-	auto main_module = nb::module_::import_("__main__");
-	if (nb::hasattr(main_module, "__file__")) {
+	// If __main__ does not have a __file__ attribute, we are in interactive mode. It is read from sys.modules, not
+	// imported: some hosts remove it, and an import would then search sys.path, raise or run a stray __main__.py.
+	auto main_module = sys.attr("modules").attr("get")("__main__", nb::none());
+	if (main_module.is_none() || nb::hasattr(main_module, "__file__")) {
 		return;
 	}
 	GetModuleState().environment = PythonEnvironmentType::INTERACTIVE;
@@ -842,7 +845,7 @@ engine::StatementGroup DuckDBPyConnection::GetStatements(const nb::object &query
 		return engine::StatementGroup(EngineSession(), statement_obj.GetStatement());
 	}
 	if (nb::isinstance<nb::str>(query)) {
-		auto sql_query = nb::cast<std::string>(nb::str(query));
+		auto sql_query = TransformPythonString(nb::str(query));
 		return engine::StatementGroup(EngineSession(), sql_query);
 	}
 	throw InvalidInputException("Please provide either a DuckDBPyStatement or a string representing the query");
@@ -1787,6 +1790,14 @@ nb::object DuckDBPyConnection::ConsumedArrowReaders() {
 	return readers->obj;
 }
 
+nb::object DuckDBPyConnection::NumpyScalarTypes() {
+	auto &types = GetModuleState().numpy_scalar_types;
+	if (!types) {
+		types = make_uniq<PyObjectHolder>(nb::dict());
+	}
+	return types->obj;
+}
+
 void DuckDBPyConnection::SetArrowSources(const nb::object &sources) {
 	auto adapt = sources.attr("adapt");
 	auto nodes = sources.attr("nodes");
@@ -1885,6 +1896,7 @@ void DuckDBPyConnection::Cleanup() {
 	GetModuleState().default_connection.Release();
 	GetModuleState().import_cache.reset();
 	GetModuleState().consumed_arrow_readers.reset();
+	GetModuleState().numpy_scalar_types.reset();
 	GetModuleState().arrow_sources_adapt.reset();
 	GetModuleState().arrow_sources_nodes.reset();
 }
