@@ -160,9 +160,6 @@ function(_duckdb_create_interface_target target_name)
                                           # functions
                 /utf-8 # treat source files as UTF-8 encoded
     )
-  elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    # libc++ rather than the older libstdc++
-    target_compile_options(${target_name} INTERFACE -stdlib=libc++)
   endif()
 
   # Link to the DuckDB static library

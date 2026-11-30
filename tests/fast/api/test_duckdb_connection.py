@@ -140,6 +140,9 @@ class TestDuckDBConnection:
         assert statements[1].type == duckdb.StatementType.SELECT
         assert statements[1].named_parameters == set()
 
+        commented = duckdb.extract_statements("select 1; /* between */ select 2 -- after")
+        assert [s.query for s in commented] == ["select 1;", " /* between */ select 2 -- after"]
+
         with pytest.raises(
             duckdb.InvalidInputException,
             match="Please provide either a DuckDBPyStatement or a string representing the query",

@@ -184,9 +184,20 @@ def register_filelike(con: _duckdb.DuckDBPyConnection, obj: object) -> SourceHan
     return con._register_filelike(obj)
 
 
-def create_view(con: _duckdb.DuckDBPyConnection, name: tuple[str, ...], sql: str, *, replace: bool) -> None:
-    """Create the persistent view at the path `name` over the SELECT in `sql`; it owns the Python objects it reads."""
-    con._create_view(name, sql, replace=replace)
+def create_view(
+    con: _duckdb.DuckDBPyConnection,
+    name: tuple[str, ...],
+    sql: str,
+    *,
+    replace: bool,
+    sources: Sequence[SourceHandle] = (),
+) -> None:
+    """Create the persistent view at the path `name` over the SELECT in `sql`.
+
+    The view owns what the registry names it reads and the `sources` handles of the relation it was made from, among
+    them the file-like objects the SELECT reads by their object store path, for as long as it exists.
+    """
+    con._create_view(name, sql, replace=replace, sources=list(sources))
 
 
 def check_text(con: _duckdb.DuckDBPyConnection, text: str, shape: str) -> int:

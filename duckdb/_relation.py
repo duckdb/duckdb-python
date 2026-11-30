@@ -1822,7 +1822,7 @@ class DuckDBPyRelation:
             if replacement is not None:
                 msg = (
                     f"Relations no longer have {name}(): a relation keeps no result between calls, so every call "
-                    f"runs it again. Use {replacement} instead."
+                    f"runs it again. Use {replacement} instead"
                 )
                 raise AttributeError(msg)
             msg = f"This relation does not contain a column by the name of '{name}'"
@@ -2859,9 +2859,10 @@ class DuckDBPyRelation:
         """
         path = _name_path(self._con, view_name)
         body, _ = _render(self, literals=True, wrap_text=True)
-        # The view holds the table reference of every registry name it reads, so its catalog entry owns its sources
-        # and its transaction decides when they go; a Python object in a database file is refused there.
-        _seam.create_view(self._con, path, body, replace=replace)
+        # The view holds the table reference of every registry name it reads and the handles of every source the
+        # relation reads, so its catalog entry owns its sources and its transaction decides when they go; a Python
+        # object in a database file is refused there.
+        _seam.create_view(self._con, path, body, replace=replace, sources=self._sources())
         return self
 
     to_view = create_view
@@ -3589,6 +3590,8 @@ def _catalog_relation(
     otherwise; a tuple is the parts of the name.
     """
     _ensure_open(con)
+    if isinstance(name, str):
+        _encodable(name)
     parts = _name_parts(name)
     if isinstance(name, str) and len(parts) > 1 and _seam.name_scope(con, parts[0]) == "none":
         relation = _catalog_source(con, (name,), step_class, qualified=False)
@@ -3697,9 +3700,11 @@ def _files(con: _duckdb.DuckDBPyConnection, source: object) -> tuple[str, tuple[
         handles.append(handle)
         return handle.name
 
-    if isinstance(source, list):
+    if isinstance(source, (list, tuple)):
         if not source:
-            raise _error(_duckdb.InvalidInputException, "Please provide a non-empty list of paths or file-like objects")
+            raise _error(
+                _duckdb.InvalidInputException, "Please provide a non-empty list or tuple of paths or file-like objects"
+            )
         paths = [one(item) for item in source]
         return _option_literal(paths), tuple(handles)
     return _option_literal(one(source)), tuple(handles)
