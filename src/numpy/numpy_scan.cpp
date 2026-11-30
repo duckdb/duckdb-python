@@ -282,7 +282,7 @@ private:
 		}
 		Entry entry {source, set.GetCastFunction(source, target, get_input), nullptr};
 		if (entry.function.HasInitLocalState()) {
-			CastLocalStateParameters parameters(get_input.context, entry.function.GetCastData());
+			CastLocalStateParameters parameters(context, entry.function.GetCastData());
 			entry.local_state = entry.function.InitLocalState(parameters);
 		}
 		casts.push_back(std::move(entry));

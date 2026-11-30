@@ -407,7 +407,7 @@ static unique_ptr<PythonFilesystem> WrapFilesystem(const nb::object &filesystem)
 void DuckDBPyConnection::RegisterFilesystem(nb::object filesystem) {
 	nb::gil_scoped_acquire gil;
 	auto wrapped = WrapFilesystem(filesystem);
-	con.GetDatabase().GetFileSystem().RegisterSubSystem(std::move(wrapped));
+	VirtualFileSystem::Get(*con.GetDatabase().instance).RegisterSubSystem(std::move(wrapped));
 }
 
 nb::list DuckDBPyConnection::ListFilesystems() {
@@ -1875,7 +1875,7 @@ ModifiedMemoryFileSystem &DuckDBPyConnection::GetObjectFileSystem() {
 			auto wrapped = WrapFilesystem(*built);
 			if (!store->filesystem) {
 				D_ASSERT(!FileSystemIsRegistered(PathLike::OBJECT_STORE_PROTOCOL));
-				con.GetDatabase().GetFileSystem().RegisterSubSystem(std::move(wrapped));
+				VirtualFileSystem::Get(*con.GetDatabase().instance).RegisterSubSystem(std::move(wrapped));
 				store->filesystem = std::move(built);
 			}
 		}

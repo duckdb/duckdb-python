@@ -693,7 +693,9 @@ def _stands_for(dtype: pl.DataType, engine_type: str) -> bool:
         return engine_type in _DATETIME_ENGINE_TYPES.get(dtype.time_unit, ())
     if isinstance(dtype, pl.Categorical):
         return engine_type.startswith("ENUM(")
-    return engine_type in _ENGINE_TYPES.get(str(dtype), ())
+    names = _ENGINE_TYPES.get(str(dtype), ())
+    # The engine prints a collated VARCHAR with its collation, as VARCHAR('NOCASE').
+    return engine_type in names or ("VARCHAR" in names and engine_type.startswith("VARCHAR("))
 
 
 def duckdb_source(relation: duckdb.DuckDBPyRelation, schema: pl.schema.Schema) -> pl.LazyFrame:

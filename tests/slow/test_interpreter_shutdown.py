@@ -368,6 +368,9 @@ ORDINARY_SHUTDOWN = [
 
         atexit.register(late)
         import duckdb
+        import _duckdb
+
+        _duckdb._set_leak_report(True)
         import fsspec
 
         fs = fsspec.filesystem("memory")
