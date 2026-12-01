@@ -343,9 +343,6 @@ def _detail_value(value: object) -> str:
 
 
 SCAN_KEYS = ("rows_scanned", "row_groups_scanned", "total_row_groups_to_scan", "bytes_scanned")
-# Every flat profile, whatever is tracked, has its operator tree under a top level "children" list, which alone
-# decides; the other keys are the flat names of the first operator and of the query time, kept as a belt.
-FLAT_FORMAT_KEYS = ("children", "latency", "operator_type", "operator_timing")
 
 
 class ProfilingInfo:
@@ -405,7 +402,8 @@ class ProfilingInfo:
         if not isinstance(profile, dict):
             msg = f"{source} is not a profile: expected a JSON object, got {type(profile).__name__}"
             raise ValueError(msg)  # noqa: TRY004
-        if any(key in profile for key in FLAT_FORMAT_KEYS):
+        # Every flat profile, from DuckDB 1.0 on and under legacy_metrics_format, has a top level "children" list.
+        if "children" in profile:
             msg = (
                 f"{source} is in the flat profiling format of DuckDB 1.x, which a 2.x engine writes only with "
                 "legacy_metrics_format = true; profile the query with a 2.x engine's default format to render it"
