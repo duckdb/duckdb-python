@@ -640,7 +640,7 @@ def main() -> None:  # noqa: D103
         description="""Given a json profile output, generate a html file showing the query graph and
         timings of operators""",
     )
-    parser.add_argument("--profile_input", help="profile input in json")
+    parser.add_argument("--profile_input", required=True, help="profile input in json")
     parser.add_argument("--out", required=False, default=False)
     parser.add_argument("--open", required=False, action="store_true", default=True)
     args = parser.parse_args()
