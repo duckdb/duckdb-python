@@ -642,7 +642,12 @@ def main() -> None:  # noqa: D103
     )
     parser.add_argument("--profile_input", help="profile input in json")
     parser.add_argument("--out", required=False, default=False)
-    parser.add_argument("--open", required=False, action="store_true", default=True)
+    parser.add_argument(
+        "--open",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Open the generated HTML in the browser (default: enabled).",
+    )
     args = parser.parse_args()
 
     input = args.profile_input
