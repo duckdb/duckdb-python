@@ -321,19 +321,34 @@ class TestQueryGraphRenderer:
         assert grid_value(html, "Peak Memory (GB)") == "2.0000"
         assert grid_value(html, "Rows Scanned") == "1,234,567"
 
-    def test_node_shade_follows_the_share_of_cpu_time(self, join_profile, tmp_path):
+    @pytest.mark.parametrize(
+        ("cpu_time", "timings", "expected"),
+        [
+            pytest.param(1.0, (0.5, 0.0), ["#dfffc3", "#f7fff0"], id="share-of-cpu-time"),
+            # Without a CPU time the total is the sum of the operator timings, 1.0 here, not their maximum.
+            pytest.param(None, (0.25, 0.75), ["#ebffd9", "#d3ffac"], id="no-cpu-time"),
+            pytest.param(0.0, (0.25, 0.75), ["#ebffd9", "#d3ffac"], id="zero-cpu-time"),
+            pytest.param(1.0, None, ["#f7fff0", "#f7fff0"], id="no-timing"),
+        ],
+    )
+    def test_node_shade_follows_the_share_of_cpu_time(self, cpu_time, timings, expected, join_profile, tmp_path):
         profile = copy_of(join_profile)
-        profile["query"]["cpu_time"] = 1.0
+        if cpu_time is None:
+            del profile["query"]["cpu_time"]
+        else:
+            profile["query"]["cpu_time"] = cpu_time
         ops = operators(profile["operator"][0])
         for op in ops:
-            op["timing"] = 0.0
-        ops[0]["timing"] = 0.5
+            if timings is None:
+                del op["timing"]
+            else:
+                op["timing"] = 0.0
+        if timings is not None:
+            ops[0]["timing"], ops[1]["timing"] = timings
 
         shades = node_shades(render(profile, tmp_path))
 
-        assert len(shades) == len(ops)
-        assert shades[0] == "#dfffc3"
-        assert shades[1] == "#f7fff0"
+        assert shades == expected + ["#f7fff0"] * (len(ops) - 2)
 
     def test_extra_info_list_values_render_each_item(self, tmp_path):
         profile = engine_profile("SELECT 1 AS x, 2 AS y")
@@ -349,12 +364,19 @@ class TestQueryGraphRenderer:
         profile = copy_of(join_profile)
         projection = next(op for op in operators(profile["operator"][0]) if op["type"] == "PROJECTION")
         projection["extra_info"] = {
-            "Projections": ["compress_integral", "__internal_z", "x,y", "__internal_compress_integral_utinyint(#0, 1)"]
+            "Projections": [
+                "compress_integral",
+                "__internal_z",
+                "x,y",
+                "__internal_compress_integral_utinyint(#0, 1)",
+                "__internal_decompress_integral_bigint(#0, 1)",
+            ]
         }
 
         html = render(profile, tmp_path)
 
-        assert "Projections: compress_integral, __internal_z, x,y, __compress_utinyint(#0, 1) <br>" in html
+        shown = "compress_integral, __internal_z, x,y, __compress_utinyint(#0, 1), __decompress_bigint(#0, 1)"
+        assert f"Projections: {shown} <br>" in html
 
     def test_profile_text_is_html_escaped(self, tmp_path):
         profile = engine_profile("SELECT '<b>&' AS x")
@@ -667,11 +689,25 @@ class TestQueryGraphCommandLine:
         assert (tmp_path / "profile.html").exists()
         assert browser_calls == []
 
-    def test_cli_without_a_path_is_a_usage_error(self, monkeypatch, browser_calls):
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param((), id="no-arguments"),
+            pytest.param(("--out", "graph.html"), id="only-out"),
+            pytest.param(("--no-open",), id="only-no-open"),
+        ],
+    )
+    def test_cli_without_a_path_is_a_usage_error(self, args, tmp_path, monkeypatch, browser_calls, capsys):
+        monkeypatch.chdir(tmp_path)
+
         with pytest.raises(SystemExit) as exc:
-            self.run_cli(monkeypatch, "--no-open")
+            self.run_cli(monkeypatch, *args)
 
         assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert err.startswith("usage: python -m duckdb.query_graph")
+        assert "the path of a JSON profile is required" in err
+        assert list(tmp_path.iterdir()) == []
         assert browser_calls == []
 
     def test_cli_rejects_non_profile_with_exit_code_1(self, tmp_path, monkeypatch, browser_calls, capsys):
