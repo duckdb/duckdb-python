@@ -278,7 +278,7 @@ class NodeTiming:  # noqa: D101
         self.percentage = 0
 
     def calculate_percentage(self, total_time: float) -> None:  # noqa: D102
-        self.percentage = self.time / total_time
+        self.percentage = self.time / total_time if total_time else 0
 
     def combine_timing(self, r: "NodeTiming") -> "NodeTiming":  # noqa: D102
         # TODO: can only add timings for same-phase nodes  # noqa: TD002, TD003
@@ -317,6 +317,39 @@ class AllTimings:  # noqa: D101
 
 def open_utf8(fpath: str, flags: str) -> object:  # noqa: D103
     return Path(fpath).open(mode=flags, encoding="utf8")
+
+
+def _profile_tree_node(node: dict) -> dict:
+    return {
+        "operator_type": node["type"],
+        "operator_timing": node.get("timing", 0),
+        "operator_cardinality": node.get("intermediate_rows", 0),
+        "result_set_size": node.get("intermediate_size_bytes", 0),
+        "extra_info": node.get("extra_info", {}),
+        "children": [_profile_tree_node(child) for child in node.get("children", [])],
+    }
+
+
+def _profile_for_html(profile: dict) -> dict:
+    if "operator" not in profile and "query" not in profile:
+        return profile
+    query = profile.get("query", {})
+    system = profile.get("system", {})
+    io = profile.get("io", {})
+    # DuckDB 2 groups metrics by section. Keep the renderer compatible with saved flat profiles.
+    metrics = {
+        "latency": query.get("total_time"),
+        "query_name": query.get("sql"),
+        "cumulative_rows_scanned": query.get("total_rows_scanned"),
+        "system_peak_buffer_memory": system.get("peak_buffer_memory"),
+        "total_bytes_read": io.get("total_bytes_read"),
+        "total_bytes_written": io.get("total_bytes_written"),
+    }
+    return {
+        "cpu_time": query.get("cpu_time", 0),
+        "children": [_profile_tree_node(node) for node in profile.get("operator", [])],
+        **{key: value for key, value in metrics.items() if value is not None},
+    }
 
 
 class ProfilingInfo:  # noqa: D101
@@ -367,7 +400,8 @@ class ProfilingInfo:  # noqa: D101
         self, name: str, result: str, cpu_time: float, card: int, est: int, result_size: int, extra_info: str
     ) -> str:
         """Generate the HTML body for a single node in the tree."""
-        node_style = f"background-color: {self._get_f7fff0_shade_hex(float(result) / cpu_time)};"
+        fraction = float(result) / cpu_time if cpu_time else 0
+        node_style = f"background-color: {self._get_f7fff0_shade_hex(fraction)};"
         new_name = "BRIDGE" if (name == "INVALID") else name.replace("_", " ")
         formatted_num = f"{float(result):.4f}"
 
@@ -426,9 +460,8 @@ class ProfilingInfo:  # noqa: D101
         return node_prefix_html + node_body + children_html + node_suffix_html
 
     # For generating the table in the top left with expandable phases
-    def _generate_timing_html(self, graph_json: object, query_timings: object) -> object:
+    def _generate_timing_html(self, json_graph: dict, query_timings: object) -> object:
         """Generates timing HTML table with expandable phases."""
-        json_graph = json.loads(graph_json)
         self._gather_timing_information(json_graph, query_timings)
         table_head = """
       <table>
@@ -499,10 +532,10 @@ class ProfilingInfo:  # noqa: D101
         return table_head + table_body
 
     @staticmethod
-    def _generate_metric_grid_html(graph_json: str) -> str:
-        json_graph = json.loads(graph_json)
+    def _generate_metric_grid_html(json_graph: dict) -> str:
+        latency = json_graph.get("latency", "N/A")
         metrics = {
-            "Execution Time (s)": f"{float(json_graph.get('latency', 'N/A')):.4f}",
+            "Execution Time (s)": f"{float(latency):.4f}" if latency != "N/A" else "N/A",
             "Total GB Read": f"{float(json_graph.get('total_bytes_read', 'N/A')) / (1024**3):.4f}"
             if json_graph.get("total_bytes_read", "N/A") != "N/A"
             else "N/A",
@@ -528,8 +561,7 @@ class ProfilingInfo:  # noqa: D101
         return metric_grid_html
 
     @staticmethod
-    def _generate_sql_query_html(graph_json: str) -> str:
-        json_graph = json.loads(graph_json)
+    def _generate_sql_query_html(json_graph: dict) -> str:
         sql_query = json_graph.get("query_name", "N/A")
         sql_html = f"""
         <details><summary><b>SQL Query</b></summary>
@@ -542,14 +574,11 @@ class ProfilingInfo:  # noqa: D101
         """
         return sql_html
 
-    def _generate_tree_html(self, graph_json: object) -> str:
-        json_graph = json.loads(graph_json)
-        cpu_time = float(json_graph["cpu_time"])
+    def _generate_tree_html(self, json_graph: dict) -> str:
+        cpu_time = float(json_graph.get("cpu_time", 0))
         tree_prefix = '<div class="tf-tree tf-gap-sm"> \n <ul>'
         tree_suffix = "</ul> </div>"
-        # first level of json is general overview
-        # TODO: make sure json output first level always has only 1 level  # noqa: TD002, TD003
-        tree_body = self._generate_tree_recursive(json_graph["children"][0], cpu_time)
+        tree_body = "".join(self._generate_tree_recursive(node, cpu_time) for node in json_graph["children"])
         return tree_prefix + tree_body + tree_suffix
 
     def _generate_ipython(self, json_input: str) -> str:
@@ -572,11 +601,9 @@ class ProfilingInfo:  # noqa: D101
         libraries = '<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet">\n'  # noqa: E501
         return {"treeflex_css": treeflex_css, "duckdb_css": qgraph_css, "libraries": libraries, "chart_script": ""}
 
-    def _gather_timing_information(self, json: str, query_timings: object) -> None:
-        # add up all of the times
-        # measure each time as a percentage of the total time.
-        # then you can return a list of [phase, time, percentage]
-        self._get_child_timings(json["children"][0], query_timings)
+    def _gather_timing_information(self, profile: dict, query_timings: object) -> None:
+        for node in profile["children"]:
+            self._get_child_timings(node, query_timings)
 
     def _translate_json_to_html(
         self, input_file: str | None = None, input_text: str | None = None, output_file: str = "profile.html"
@@ -591,10 +618,11 @@ class ProfilingInfo:  # noqa: D101
             print("please provide either input file or input text")
             exit(1)
         html_output = self._generate_style_html(text, True)
-        highlight_metric_grid = self._generate_metric_grid_html(text)
-        timing_table = self._generate_timing_html(text, query_timings)
-        tree_output = self._generate_tree_html(text)
-        sql_query_html = self._generate_sql_query_html(text)
+        profile = _profile_for_html(json.loads(text))
+        highlight_metric_grid = self._generate_metric_grid_html(profile)
+        timing_table = self._generate_timing_html(profile, query_timings)
+        tree_output = self._generate_tree_html(profile)
+        sql_query_html = self._generate_sql_query_html(profile)
         # finally create and write the html
         with open_utf8(output_file, "w+") as f:
             html = """<!DOCTYPE html>
