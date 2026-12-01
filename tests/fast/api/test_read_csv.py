@@ -1,6 +1,5 @@
 import datetime
 import gc
-import platform
 import re
 import sys
 import threading
@@ -454,7 +453,6 @@ class TestReadCSV:
         res = con.sql("select * from rel order by all").fetchall()
         assert res == [(1,), (2,), (3,), (4,), (5,), (6,)]
 
-    @pytest.mark.xfail(condition=platform.system() == "Emscripten", reason="time zones not working")
     def test_read_csv_combined(self, duckdb_cursor):
         CSV_FILE = TestFile("stress_test.csv")
         COLUMNS = {
@@ -563,7 +561,7 @@ class TestReadCSV:
         con = duckdb.connect()
         files = []
         with pytest.raises(
-            duckdb.InvalidInputException, match="Please provide a non-empty list of paths or file-like objects"
+            duckdb.InvalidInputException, match="Please provide a non-empty list or tuple of paths or file-like objects"
         ):
             con.read_csv(files)
 

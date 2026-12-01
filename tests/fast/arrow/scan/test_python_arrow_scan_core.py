@@ -236,7 +236,7 @@ EXPECTED = {
     "decimal32": ("DECIMAL(5,2)", PARQUET),
     "decimal64": ("DECIMAL(12,2)", PARQUET),
     "decimal128": ("DECIMAL(38,2)", PARQUET),
-    "decimal256": (None, (duckdb.NotImplementedException, "Unsupported Internal Arrow Type for Decimal d:20,2,256")),
+    "decimal256": ("DECIMAL(20,2)", PARQUET),
     "string": ("VARCHAR", PARQUET),
     "large_string": ("VARCHAR", PARQUET),
     "string_view": ("VARCHAR", PARQUET),
@@ -2543,6 +2543,8 @@ spec = importlib.util.spec_from_file_location("scan_core", {str(Path(__file__))!
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 import duckdb, pyarrow as pa
+import _duckdb
+_duckdb._set_leak_report(True)
 table = pa.table({{"i": list(range(50_000))}})
 con = duckdb.connect(config={{"threads": 4}})
 if {state!r} in ("registered_reader", "reader_read_with_limit"):

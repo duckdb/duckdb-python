@@ -1,5 +1,6 @@
 #include "duckdb_python/engine/connection.hpp"
 
+#include "duckdb/main/context.hpp"
 #include "duckdb/main/statement_iterator.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/planner/statement_preprocessor.hpp"
@@ -17,7 +18,7 @@ namespace duckdb {
 namespace engine {
 
 shared_ptr<ConnectionState> ConnectionState::Get(ClientContext &context) {
-	return context.registered_state->GetOrCreate<ConnectionState>("python_connection_state");
+	return context.GetContext().GetRegisteredState().GetOrCreate<ConnectionState>("python_connection_state");
 }
 
 static constexpr const char *BUSY_ERROR =
@@ -65,12 +66,16 @@ bool CallbackScope::Inside(const ClientContext &context) {
 	return false;
 }
 
+void ThrowBusy() {
+	throw ResourceInUseException(BUSY_ERROR);
+}
+
 ConnectionClaim::ConnectionClaim(ConnectionState &state_p, const ClientContext &context) : state(state_p) {
 	if (CallbackScope::Inside(context)) {
 		throw ResourceInUseException(CALLBACK_ERROR);
 	}
 	if (state.busy.exchange(true)) {
-		throw ResourceInUseException(BUSY_ERROR);
+		ThrowBusy();
 	}
 	if (Exiting()) {
 		state.admitted_during_exit = OnExitThread();
@@ -89,7 +94,7 @@ void ConnectionState::ThrowIfBusy(const ClientContext &context) const {
 		throw ResourceInUseException(CALLBACK_ERROR);
 	}
 	if (busy) {
-		throw ResourceInUseException(BUSY_ERROR);
+		ThrowBusy();
 	}
 }
 
@@ -340,14 +345,9 @@ ConnectionClaim Session::Claim() {
 	return ConnectionClaim(*state, *context);
 }
 
-shared_ptr<Result> Session::Submit(unique_ptr<SQLStatement> statement, identifier_map_t<BoundParameterData> &values,
-                                   const Format &format) {
-	auto claim = Claim();
-	return SubmitClaimed(std::move(statement), values, format);
-}
-
 shared_ptr<Result> Session::SubmitClaimed(unique_ptr<SQLStatement> statement,
                                           identifier_map_t<BoundParameterData> &values, const Format &format) {
+	D_ASSERT(state->Claimed());
 	auto written_type = statement->type;
 	registry->CountStatement(written_type);
 	auto handle = context->Submit(std::move(statement), values, QueryParameters(format.EngineFormat()));
@@ -357,9 +357,9 @@ shared_ptr<Result> Session::SubmitClaimed(unique_ptr<SQLStatement> statement,
 	return result;
 }
 
-shared_ptr<Result> Session::Submit(Prepared &prepared, identifier_map_t<BoundParameterData> &values,
-                                   const Format &format) {
-	ConnectionClaim claim(*state, *context);
+shared_ptr<Result> Session::SubmitClaimed(Prepared &prepared, identifier_map_t<BoundParameterData> &values,
+                                          const Format &format) {
+	D_ASSERT(state->Claimed());
 	registry->CountStatement(prepared.statement->GetStatementType());
 	unique_ptr<QueryResult> handle;
 	{
@@ -372,8 +372,9 @@ shared_ptr<Result> Session::Submit(Prepared &prepared, identifier_map_t<BoundPar
 	return result;
 }
 
-shared_ptr<Result> Session::Submit(unique_ptr<ColumnDataCollection> collection, const vector<Identifier> &names,
-                                   const Format &format) {
+shared_ptr<Result> Session::SubmitClaimed(unique_ptr<ColumnDataCollection> collection, const vector<Identifier> &names,
+                                          const Format &format) {
+	D_ASSERT(state->Claimed());
 	// The binder rejects duplicate column names; the caller keeps the originals
 	auto deduplicated_names = names;
 	QueryResult::DeduplicateColumns(deduplicated_names);
@@ -386,7 +387,7 @@ shared_ptr<Result> Session::Submit(unique_ptr<ColumnDataCollection> collection, 
 	auto select = make_uniq<SelectStatement>();
 	select->node = std::move(select_node);
 	identifier_map_t<BoundParameterData> no_values;
-	return Submit(std::move(select), no_values, format);
+	return SubmitClaimed(std::move(select), no_values, format);
 }
 
 StatementSignature Session::Bind(unique_ptr<SQLStatement> statement, ResolvedTables &tables) {
@@ -414,8 +415,9 @@ StatementSignature Session::Bind(unique_ptr<SQLStatement> statement, ResolvedTab
 			    if (expanded.statements.size() > 1) {
 				    throw InvalidInputException(ClientContext::EXPANDING_PARAMETERS_ERROR);
 			    }
-			    // The planner types each parameter from its value, as a rebind for the values run with does
-			    Planner planner(*context);
+			    // The planner types each parameter from its value, as a rebind for the values run with does; a
+			    // describe binds only, as BindStatement does without values
+			    Planner planner(*context, PlanningMode::BIND_ONLY);
 			    planner.parameter_data = values;
 			    planner.CreatePlan(std::move(expanded.statements[0]));
 			    signature.names = planner.names;
@@ -557,6 +559,10 @@ shared_ptr<Result> StatementGroup::Choose(shared_ptr<Result> last) {
 
 void StatementGroup::RefuseParameters() {
 	auto claim = session.Claim();
+	RefuseParametersClaimed();
+}
+
+void StatementGroup::RefuseParametersClaimed() {
 	Fail(ErrorData(InvalidInputException("Parameters were given, but the last statement of the query takes none")));
 }
 

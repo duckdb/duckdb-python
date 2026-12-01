@@ -171,6 +171,8 @@ import pyarrow as pa
 
 with mock.patch.dict(sys.modules):
     import duckdb
+    import _duckdb
+    _duckdb._set_leak_report(True)
 table = pa.table({{"id": [1, 2, 3]}})
 sink = io.BytesIO()
 with pa.ipc.new_stream(sink, table.schema) as writer:
@@ -450,9 +452,10 @@ class TestSingleUseReaderScannedTwice:
         with pytest.raises(duckdb.InvalidInputException, match=CONSUMED):
             scan.run("SELECT (SELECT count(*) FROM src), (SELECT count(*) FROM src)")
 
-    def test_recursive_cte_raises(self, duckdb_cursor, make_reader):
+    @pytest.mark.parametrize("entry", ["register", "replacement"])
+    def test_recursive_cte_raises(self, duckdb_cursor, make_reader, entry):
         # The recursive step scans the reader again on every iteration.
-        scan = Replaced(duckdb_cursor, make_reader())
+        scan = ENTRY_POINTS[entry](duckdb_cursor, make_reader())
         sql = """
             WITH RECURSIVE r(i) AS (
                 SELECT 0 UNION ALL SELECT i + 1 FROM r JOIN src ON src.id = 1 WHERE i < 3

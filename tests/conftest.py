@@ -1,4 +1,5 @@
 import os
+import sys
 import warnings
 from importlib import import_module
 from pathlib import Path
@@ -19,6 +20,10 @@ except ImportError:
     pyarrow_dtype = None
 
 
+# Template string syntax does not parse before Python 3.14.
+collect_ignore = [] if sys.version_info >= (3, 14) else ["fast/api/test_template_strings.py"]
+
+
 # Version-aware helpers for Pandas 2.x vs 3.0 compatibility
 def _get_pandas_ge_3():
     if pandas is None:
@@ -29,6 +34,16 @@ def _get_pandas_ge_3():
 
 
 PANDAS_GE_3 = _get_pandas_ge_3()
+
+
+def _get_engine_ge_2_1():
+    from packaging.version import Version
+
+    return Version(duckdb.__version__) >= Version("2.1.0.dev0")
+
+
+# A client branch builds against the engine branch of its own version, so the version names the engine's behaviour.
+ENGINE_GE_2_1 = _get_engine_ge_2_1()
 
 
 def is_string_dtype(dtype):

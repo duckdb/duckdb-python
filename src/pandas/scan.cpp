@@ -77,6 +77,8 @@ PandasScanFunction::PandasScanFunction()
 	deserialize = PandasDeserialize;
 	projection_pushdown = true;
 	get_virtual_columns = PandasScanGetVirtualColumns;
+	// Converting object columns runs Python code, which may have side effects, on every execution
+	stability = FunctionStability::VOLATILE;
 }
 
 virtual_column_map_t PandasScanFunction::PandasScanGetVirtualColumns(ClientContext &context,
@@ -285,7 +287,7 @@ nb::object PandasScanFunction::PandasWithBoundNames(const nb::object &df) {
 	return df;
 }
 
-void PandasScanFunction::PandasSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
+void PandasScanFunction::PandasSerialize(Serializer &serializer, const optional_ptr<const FunctionData> bind_data,
                                          const BoundTableFunction &function) {
 	throw NotImplementedException("PandasScan function cannot be serialized");
 }

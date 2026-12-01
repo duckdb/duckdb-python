@@ -25,7 +25,16 @@ from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, cast
 import _duckdb
 
 from duckdb import _seam
-from duckdb._expression import PendingCase, _is_value, constant, fold_name, plain_value, quote, text_tokens
+from duckdb._expression import (
+    PendingCase,
+    _is_value,
+    constant,
+    fold_name,
+    identifier,
+    plain_value,
+    quote,
+    text_tokens,
+)
 from duckdb._sql_keywords import KEYWORDS
 
 if TYPE_CHECKING:
@@ -63,9 +72,14 @@ _REMOVED_METHODS = {
     "fetch_df_chunk": "rel.to_arrow_reader() to read in batches, or rel.limit(n).df()",
     "execute": "rel.materialize() to run it once and keep its rows, or a method such as fetchall()",
 }
+_POLARS_DECIMAL_DIGITS = 38
+_NESTED_TYPE_IDS = frozenset({"list", "array", "struct", "tuple", "map", "union"})
 _BARE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_LOWER_NAME = re.compile(r"^[a-z_][a-z0-9_]*$")
-_SHOW_PRAGMA = re.compile(r"""^\s*pragma\s+(?:"show"|show)\s*\(\s*'((?:[^']|'')*)'\s*\)\s*;?\s*$""", re.IGNORECASE)
+# The keywords match ASCII letters only, so a look-alike letter is not a keyword; the whitespace stays Unicode, as the
+# engine's parser reads a no-break space between the words as a space.
+_SHOW_PRAGMA = re.compile(
+    r"""^\s*(?a:pragma)\s+(?:"(?a:show)"|(?a:show))\s*\(\s*'((?:[^']|'')*)'\s*\)\s*;?\s*$""", re.IGNORECASE
+)
 _ERROR_NAMES = {
     "InvalidInputException": "Invalid Input",
     "BinderException": "Binder",
@@ -81,6 +95,28 @@ def _error(kind: type[Exception], message: str) -> Exception:
     """An engine exception class with the engine's prefix on its message, as the C++ relation raised them."""
     prefix = _ERROR_NAMES.get(kind.__name__)
     return kind(f"{prefix} Error: {message}" if prefix else message)
+
+
+def _refuse_wide_decimals_for_polars(types: Iterable[DuckDBPyType]) -> None:
+    """Raise for a decimal wider than polars holds, at any depth, before an export that polars meets with a panic."""
+    from duckdb.sqltypes import DuckDBPyType
+
+    def check(kind: DuckDBPyType) -> None:
+        if kind.id == "decimal":
+            precision, scale = (cast("int", value) for _, value in kind.children)
+            if precision > _POLARS_DECIMAL_DIGITS:
+                message = (
+                    f"Converting DECIMAL({precision},{scale}) to polars is not supported: polars holds at most "
+                    f"{_POLARS_DECIMAL_DIGITS} digits; cast the column to DOUBLE or VARCHAR"
+                )
+                raise _error(_duckdb.NotImplementedException, message)
+        elif kind.id in _NESTED_TYPE_IDS:
+            for _, child in kind.children:
+                if isinstance(child, DuckDBPyType):
+                    check(child)
+
+    for kind in types:
+        check(kind)
 
 
 def _name_text(name: str) -> str:
@@ -164,11 +200,6 @@ def _query_statement(step: QueryOver, source: str, ctes: list[tuple[str, str]]) 
     if clause is None and first in ("select", "from", "values"):
         return _assemble([*ctes, own], step.text)
     return _assemble([*ctes, own], _wrap(step.text, "_q"))
-
-
-def _optional_quote(part: str) -> str:
-    """A name part as the engine prints a qualified name: bare when it is a plain lower case identifier."""
-    return part if _LOWER_NAME.match(part) and part not in KEYWORDS else quote(part)
 
 
 def _api() -> Any:  # noqa: ANN401
@@ -340,8 +371,8 @@ def _assemble(ctes: list[tuple[str, str]], body: str) -> str:
 def _stub(names: list[str], types: list[DuckDBPyType]) -> str | None:
     """An empty SELECT of typed NULLs standing in for these columns, or None where one has a type it cannot write.
 
-    A type's text leaves out its collation, which a column of its own carries as COLLATE; a collation on a type inside
-    a list or struct has no such spelling.
+    A 2.0 engine's type text leaves a collation out, so a column of its own carries it as COLLATE, and a collation on a
+    type inside a list or struct cannot be written from the type's text there.
     """
     columns: list[str] = []
     for name, type_ in zip(names, types, strict=True):
@@ -370,32 +401,6 @@ def _stand_in_type(type_: DuckDBPyType) -> str:
         key, value = (cast("DuckDBPyType", child) for _, child in children)
         return f"MAP({_stand_in_type(key)}, {_stand_in_type(value)})"
     return str(type_)
-
-
-def _split_qualified(text: str) -> list[str]:
-    """The parts of a dotted name, where a part in double quotes may hold dots."""
-    parts: list[str] = []
-    current: list[str] = []
-    quoted = False
-    index = 0
-    while index < len(text):
-        char = text[index]
-        if char == '"':
-            if quoted and index + 1 < len(text) and text[index + 1] == '"':
-                current.append('"')
-                index += 2
-                continue
-            quoted = not quoted
-        elif char == "." and not quoted:
-            parts.append("".join(current))
-            current = []
-        else:
-            current.append(char)
-        index += 1
-    if quoted:
-        raise _error(_duckdb.ParserException, f"Unterminated quoted identifier in qualified name! (input: {text})")
-    parts.append("".join(current))
-    return parts
 
 
 def _split_list(text: str) -> list[str]:
@@ -1554,7 +1559,21 @@ def _refresh(top: DuckDBPyRelation) -> None:
 
 
 class DuckDBPyRelation:
-    """A query built a step at a time; it runs only when a method reads its rows, and runs again on every read."""
+    """A query built a step at a time; it runs only when a method reads its rows, and runs again on every read.
+
+    A table or view name given to create, to_table, insert_into, create_view or to_view is a string or a tuple of
+    strings. A string is read by the engine's own reader of a qualified name string, the one the appender and
+    pragma show use: it is split at the dots outside double quotes into catalog, schema path and name, however deep
+    the schema path; a part in double quotes may hold dots, and a doubled quote inside it is one quote
+    ('"my.schema"."my table"'); a trailing dot is dropped; an empty part, an unterminated quote or a quote in the
+    wrong place is refused. Every part is then one identifier taken verbatim: no case folding, no trimming of
+    whitespace, a keyword or a name with a space accepted quoted or not, and a single quote or a backtick an ordinary
+    character. These are the engine's rules for such a string, not the SQL lexer's. A tuple of strings is the parts
+    themselves, outermost first (("my.schema", "my table")), each read by its text, so a str subclass counts by its
+    value. An unqualified name follows the connection's search path, as in SQL. The connection's table() and view()
+    read a name the same way, except that a string is one name, a file path for instance, when the reader refuses it
+    or when its first part names neither a schema nor a database.
+    """
 
     __slots__ = (
         "__weakref__",
@@ -1803,7 +1822,7 @@ class DuckDBPyRelation:
             if replacement is not None:
                 msg = (
                     f"Relations no longer have {name}(): a relation keeps no result between calls, so every call "
-                    f"runs it again. Use {replacement} instead."
+                    f"runs it again. Use {replacement} instead"
                 )
                 raise AttributeError(msg)
             msg = f"This relation does not contain a column by the name of '{name}'"
@@ -2565,6 +2584,7 @@ class DuckDBPyRelation:
         import polars
 
         if not lazy:
+            _refuse_wide_decimals_for_polars(self.types)
             table = self._submit("arrow", int(batch_size)).arrow_table(to_polars=True)
             return polars.from_arrow(table, rechunk=False)
         from duckdb.polars_io import duckdb_source
@@ -2573,6 +2593,7 @@ class DuckDBPyRelation:
         # reads it that way too and its rows carry the names the schema promises.
         text = _wrap(_render(self, literals=True)[0], _unnamed())
         unique = DuckDBPyRelation._make(self._con, Sql(text), alias=_unnamed(), handles=(self,))
+        _refuse_wide_decimals_for_polars(unique.types)
         schema = polars.DataFrame(_seam.arrow_schema(self._con, unique.columns, unique.types).empty_table()).schema
         return duckdb_source(unique, schema)
 
@@ -2715,6 +2736,9 @@ class DuckDBPyRelation:
         expression writes, runs at the call and the relation holds what it returned.
         """
         _ensure_open(self._con)
+        if isinstance(virtual_table_name, str):
+            # The text of the name, so a str subclass such as an Enum member counts by its value everywhere below
+            virtual_table_name = str.__str__(virtual_table_name)
         text = _strip_semicolons(sql_query)
         if _seam.statement_count(self._con, text) != 1:
             raise _error(_duckdb.InvalidInputException, "'DuckDBPyRelation.query' only accepts a single statement")
@@ -2724,10 +2748,7 @@ class DuckDBPyRelation:
         shown = _SHOW_PRAGMA.match(text)
         if shown is not None:
             literal = shown.group(1).replace("''", "'")
-            parts = _split_qualified(literal)
-            if not all(parts):
-                raise _error(_duckdb.ParserException, f"Zero-length identifier in qualified name! (input: {literal})")
-            text = "DESCRIBE " + ".".join(quote(p) for p in parts)
+            text = "DESCRIBE " + identifier(_name_path(self._con, literal))
         _refresh(self)
         with _reading_as(self, virtual_table_name):
             _, last, kind, _ = _seam.prepare_script_parsed(self._con, text, None)
@@ -2768,24 +2789,22 @@ class DuckDBPyRelation:
         result.drain()
         return result
 
-    def create(self, table_name: str) -> None:
+    def create(self, table_name: str | tuple[str, ...]) -> None:
         """Creates a new table named table_name with the contents of the relation object.
 
-        The name is table, schema.table or catalog.schema.table, and a part may be double quoted; a name of more than
-        three parts needs SQL (CREATE TABLE AS) for now.
+        The name is a dotted string or a tuple of its parts, read as the class notes on names say.
         """
-        target = _write_target(self._con, table_name, "CREATE TABLE {} AS")
+        target = identifier(_name_path(self._con, table_name))
         self._write(f"CREATE TABLE {target} AS ")
 
     to_table = create
 
-    def insert_into(self, table_name: str) -> None:
+    def insert_into(self, table_name: str | tuple[str, ...]) -> None:
         """Inserts the relation object into an existing table named table_name.
 
-        The name is table, schema.table or catalog.schema.table, and a part may be double quoted; a name of more than
-        three parts needs SQL (INSERT INTO) for now.
+        The name is a dotted string or a tuple of its parts, read as the class notes on names say.
         """
-        target = _write_target(self._con, table_name, "INSERT INTO {}")
+        target = identifier(_name_path(self._con, table_name))
         self._write(f"INSERT INTO {target} ")
 
     def insert(self, values: object) -> None:
@@ -2833,13 +2852,17 @@ class DuckDBPyRelation:
         assert isinstance(step, Table)
         _seam.submit(self._con, f"UPDATE {step.name()} SET {', '.join(assignments)}{where}", None).drain()
 
-    def create_view(self, view_name: str, replace: bool = True) -> DuckDBPyRelation:  # noqa: FBT001
-        """Creates a view named view_name that refers to the relation object."""
+    def create_view(self, view_name: str | tuple[str, ...], replace: bool = True) -> DuckDBPyRelation:  # noqa: FBT001
+        """Creates a view named view_name that refers to the relation object.
+
+        The name is a dotted string or a tuple of its parts, read as the class notes on names say.
+        """
+        path = _name_path(self._con, view_name)
         body, _ = _render(self, literals=True, wrap_text=True)
         # The view holds the table reference of every registry name it reads and the handles of every source the
         # relation reads, so its catalog entry owns its sources and its transaction decides when they go; a Python
         # object in a database file is refused there.
-        _seam.create_view(self._con, view_name, body, replace=replace, sources=self._sources())
+        _seam.create_view(self._con, path, body, replace=replace, sources=self._sources())
         return self
 
     to_view = create_view
@@ -3148,20 +3171,25 @@ def _ensure_open(con: _duckdb.DuckDBPyConnection) -> None:
     _seam.catalog_version(con)
 
 
-def _write_target(con: _duckdb.DuckDBPyConnection, name: str, sql_form: str) -> str:
-    """The table a write names, as catalog, schema and table parts; a longer path is refused, as today."""
+def _name_path(con: _duckdb.DuckDBPyConnection, name: str | tuple[str, ...]) -> tuple[str, ...]:
+    """The parts of a table or view name, outermost first: a string as the engine reads one, a tuple as given."""
     _ensure_open(con)
-    parts = _split_qualified(name) if name else [""]
-    if any(not part for part in parts):
-        raise _error(_duckdb.ParserException, f"Zero-length identifier in qualified name! (input: {name})")
-    if len(parts) > 3:
-        rendered = ".".join(_optional_quote(p) for p in parts)
-        message = (
-            f"The relation API cannot address a nested schema path such as {rendered} yet; use SQL "
-            f"({sql_form.format(rendered)}) instead"
-        )
-        raise _error(_duckdb.NotImplementedException, message)
-    return ".".join(quote(p) for p in parts)
+    return tuple(_seam.name_components(name)) if isinstance(name, str) else _name_tuple(name)
+
+
+def _name_tuple(name: object) -> tuple[str, ...]:
+    """The parts of a name given as a tuple, each the text of its string, refused as the seam refuses them."""
+    if not isinstance(name, (tuple, list)):
+        raise _error(_duckdb.InvalidInputException, "A name is given as a string, or as a tuple of its parts")
+    if not name:
+        raise _error(_duckdb.InvalidInputException, "A name must have at least one part")
+    if not all(isinstance(part, str) for part in name):
+        raise _error(_duckdb.InvalidInputException, "Every part of a name must be a string")
+    parts = tuple(str.__str__(part) for part in name)
+    if not all(parts):
+        message = f"Zero-length identifier in qualified name! (input: {identifier(parts)})"
+        raise _error(_duckdb.ParserException, message)
+    return parts
 
 
 def _string_option(options: list[tuple[str, str]], method: str, argument: str, value: object, option: str) -> None:
@@ -3413,8 +3441,11 @@ def _reading_source(
     values: list[Any] | dict[str, Any] | None,
     alias: str,
     parsed: _duckdb.Statement | None = None,
+    handles: tuple[_seam.SourceHandle, ...] = (),
 ) -> DuckDBPyRelation | None:
     """A lazy relation over a query that reads, or None when the binder says it must run now.
+
+    `handles` keep the sources the text reads under their registered names readable while the relation lives.
 
     A SELECT the engine says changes a database, through a common table expression that writes or a sequence's
     nextval, runs at the call, because a relation over it would write again on every read.
@@ -3427,7 +3458,7 @@ def _reading_source(
         Sql(text, markers),
         alias=alias or _unnamed(),
         params=values,
-        handles=tuple(handle for _, handle in signature.captured),
+        handles=tuple(handle for _, handle in signature.captured) + handles,
         captured=tuple((name, handle.name) for name, handle in signature.captured),
         schema=(signature.names, signature.types),
     )
@@ -3471,13 +3502,24 @@ def _run_now(
 
 
 def sql(
-    con: _duckdb.DuckDBPyConnection, query: object, alias: str = "", params: object = None
+    con: _duckdb.DuckDBPyConnection,
+    query: object,
+    alias: str = "",
+    params: object = None,
+    handles: tuple[_seam.SourceHandle, ...] = (),
 ) -> DuckDBPyRelation | None:
     """A relation over the last statement of a query; the statements before it run now.
 
     The last statement is lazy when it parses as a SELECT and the binder describes it; any other statement runs now
-    and the relation holds what it returned.
+    and the relation holds what it returned. `handles` keep sources the text reads by their registered names: a lazy
+    relation holds them, a statement that runs now needs them only during the call.
     """
+    if not isinstance(query, (str, _duckdb.Statement)):
+        # The template module imports this one.
+        from duckdb import _template
+
+        if _template.is_template(query):
+            return _template.sql(con, query, alias, params)
     given = _has_values(params)
     params = _copied(params) if given else None
     _refuse_one_name_twice(params)
@@ -3497,19 +3539,23 @@ def sql(
             values = _parameter_values(markers, params)
         elif markers:
             _parameter_values(markers, [] if markers[0].positional else {})
-        relation = _reading_source(con, text, markers, values, alias, parsed)
+        relation = _reading_source(con, text, markers, values, alias, parsed, handles)
         if relation is not None:
             return relation
     return _run_now(con, text, params, alias, kept)
 
 
-def _name_parts(name: str) -> tuple[str, ...]:
-    """The parts of a dotted name, or the whole name as one part when it cannot be one (a path such as ./x.csv)."""
+def _name_parts(name: str | tuple[str, ...]) -> tuple[str, ...]:
+    """The parts of a name: a tuple as given, a string as the engine reads one, or whole when the engine refuses it.
+
+    A string the engine's reader refuses, such as the path ./x.csv, is one name.
+    """
+    if not isinstance(name, str):
+        return _name_tuple(name)
     try:
-        parts = tuple(_split_qualified(name))
+        return tuple(_seam.name_components(name))
     except _duckdb.ParserException:
         return (name,)
-    return (name,) if any(not part for part in parts) else parts
 
 
 def _catalog_source(
@@ -3535,27 +3581,32 @@ def _catalog_source(
     return DuckDBPyRelation._make(con, step, alias=alias, schema=schema, return_type=signature.return_type)
 
 
-def _catalog_relation(con: _duckdb.DuckDBPyConnection, name: str, step_class: type[Table]) -> DuckDBPyRelation:
+def _catalog_relation(
+    con: _duckdb.DuckDBPyConnection, name: str | tuple[str, ...], step_class: type[Table]
+) -> DuckDBPyRelation:
     """A relation reading a catalog entry or a file by name.
 
-    A dotted name is qualified when its first part names a schema or a database, as SQL reads it, and is one name
-    otherwise.
+    A dotted string is qualified when its first part names a schema or a database, as SQL reads it, and is one name
+    otherwise; a tuple is the parts of the name.
     """
+    _ensure_open(con)
+    if isinstance(name, str):
+        _encodable(name)
     parts = _name_parts(name)
-    if len(parts) > 1 and _seam.name_scope(con, parts[0]) == "none":
+    if isinstance(name, str) and len(parts) > 1 and _seam.name_scope(con, parts[0]) == "none":
         relation = _catalog_source(con, (name,), step_class, qualified=False)
         relation._alias = name
         return relation
     return _catalog_source(con, parts, step_class)
 
 
-def table(con: _duckdb.DuckDBPyConnection, table_name: str) -> DuckDBPyRelation:
-    """A relation reading a table, a view or a file by name."""
+def table(con: _duckdb.DuckDBPyConnection, table_name: str | tuple[str, ...]) -> DuckDBPyRelation:
+    """A relation reading a table, a view or a file by name; a tuple is the parts of a qualified name."""
     return _catalog_relation(con, table_name, Table)
 
 
-def view(con: _duckdb.DuckDBPyConnection, view_name: str) -> DuckDBPyRelation:
-    """A relation reading a view by name."""
+def view(con: _duckdb.DuckDBPyConnection, view_name: str | tuple[str, ...]) -> DuckDBPyRelation:
+    """A relation reading a view by name; a tuple is the parts of a qualified name."""
     return _catalog_relation(con, view_name, View)
 
 
@@ -3649,9 +3700,11 @@ def _files(con: _duckdb.DuckDBPyConnection, source: object) -> tuple[str, tuple[
         handles.append(handle)
         return handle.name
 
-    if isinstance(source, list):
+    if isinstance(source, (list, tuple)):
         if not source:
-            raise _error(_duckdb.InvalidInputException, "Please provide a non-empty list of paths or file-like objects")
+            raise _error(
+                _duckdb.InvalidInputException, "Please provide a non-empty list or tuple of paths or file-like objects"
+            )
         paths = [one(item) for item in source]
         return _option_literal(paths), tuple(handles)
     return _option_literal(one(source)), tuple(handles)
@@ -4279,22 +4332,33 @@ def read_parquet(
     return _reader(con, "parquet_scan", "SUBQUERY_RELATION", (files, handles), options)
 
 
-def _is_dataframe(obj: object) -> bool:
-    return any(c.__module__.startswith("pandas") and c.__name__ == "DataFrame" for c in type(obj).__mro__)
+def _is_dataframe(obj: object, *, series: bool = False) -> bool:
+    """Whether an object is a pandas DataFrame, or with `series` also a Series, judged from its class."""
+    names = ("DataFrame", "Series") if series else ("DataFrame",)
+    return any(
+        isinstance(c.__module__, str) and c.__module__.startswith("pandas") and c.__name__ in names
+        for c in type(obj).__mro__
+    )
 
 
-def _arrow_shaped(obj: object) -> bool:
-    """Whether an object could be an Arrow source, judged from its class alone, so none of its own code runs."""
+def _arrow_shaped(obj: object, *, probe: bool = True) -> bool:
+    """Whether an object could be an Arrow source, judged from its class.
+
+    With `probe`, an export defined as a property is read to see whether it is there; without it, none of the
+    object's own code runs.
+    """
     kind = type(obj)
     if kind.__name__ == "PyCapsule":
         return True
-    if any(c.__module__.partition(".")[0] in ("pyarrow", "polars") for c in kind.__mro__):
+    if any(
+        isinstance(c.__module__, str) and c.__module__.partition(".")[0] in ("pyarrow", "polars") for c in kind.__mro__
+    ):
         return True
     for name in ("__arrow_c_stream__", "__arrow_c_array__"):
         found = inspect.getattr_static(kind, name, None)
         if found is None:
             continue
-        if isinstance(found, property):
+        if isinstance(found, property) and probe:
             try:
                 getattr(obj, name)
             except AttributeError:
@@ -4333,7 +4397,9 @@ def from_arrow(con: _duckdb.DuckDBPyConnection, arrow_object: object) -> DuckDBP
 _SQL_DOC = (
     "Run a SQL query. A statement that only reads returns a relation that runs the query each time it is read, "
     "parameter values bound at every run. Any other statement runs once, now, and gives a relation over what it "
-    "returned. Statements before the last one run immediately."
+    'returned. Statements before the last one run immediately. A template string, t"...", binds each of its '
+    "values as a parameter and reads a field that holds a relation, a pandas DataFrame or Series, or an Arrow object "
+    "as that table; {name:i} writes a name and {template:q} splices a template."
 )
 
 
@@ -4350,12 +4416,12 @@ def _connection_sql(
 _connection_sql.__doc__ = _SQL_DOC
 
 
-def _connection_table(self: _duckdb.DuckDBPyConnection, table_name: str) -> DuckDBPyRelation:
+def _connection_table(self: _duckdb.DuckDBPyConnection, table_name: str | tuple[str, ...]) -> DuckDBPyRelation:
     """Create a relation object for the named table."""
     return table(self, table_name)
 
 
-def _connection_view(self: _duckdb.DuckDBPyConnection, view_name: str) -> DuckDBPyRelation:
+def _connection_view(self: _duckdb.DuckDBPyConnection, view_name: str | tuple[str, ...]) -> DuckDBPyRelation:
     """Create a relation object for the named view."""
     return view(self, view_name)
 
@@ -4466,12 +4532,16 @@ def module_sql(
 module_sql.__doc__ = _SQL_DOC
 
 
-def module_table(table_name: str, *, connection: _duckdb.DuckDBPyConnection | None = None) -> DuckDBPyRelation:
+def module_table(
+    table_name: str | tuple[str, ...], *, connection: _duckdb.DuckDBPyConnection | None = None
+) -> DuckDBPyRelation:
     """Create a relation object for the named table."""
     return table(_connection(connection), table_name)
 
 
-def module_view(view_name: str, *, connection: _duckdb.DuckDBPyConnection | None = None) -> DuckDBPyRelation:
+def module_view(
+    view_name: str | tuple[str, ...], *, connection: _duckdb.DuckDBPyConnection | None = None
+) -> DuckDBPyRelation:
     """Create a relation object for the named view."""
     return view(_connection(connection), view_name)
 

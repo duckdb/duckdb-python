@@ -185,9 +185,14 @@ def register_filelike(con: _duckdb.DuckDBPyConnection, obj: object) -> SourceHan
 
 
 def create_view(
-    con: _duckdb.DuckDBPyConnection, name: str, sql: str, *, replace: bool, sources: Sequence[SourceHandle] = ()
+    con: _duckdb.DuckDBPyConnection,
+    name: tuple[str, ...],
+    sql: str,
+    *,
+    replace: bool,
+    sources: Sequence[SourceHandle] = (),
 ) -> None:
-    """Create the persistent view `name` over the SELECT in `sql`.
+    """Create the persistent view at the path `name` over the SELECT in `sql`.
 
     The view owns what the registry names it reads and the `sources` handles of the relation it was made from, among
     them the file-like objects the SELECT reads by their object store path, for as long as it exists.
@@ -232,6 +237,17 @@ def value_literal(value: object) -> str:
 def column_reference(text: str) -> list[str] | None:
     """The parts of the column reference `text` is, as the engine's parser reads it, or None when it is not one."""
     return _duckdb._column_reference(text)
+
+
+def name_components(text: str) -> list[str]:
+    """The parts of a qualified name string, read by the engine's own reader of such strings.
+
+    The reader the appender and pragma show use: the string is split at the dots outside double quotes; a part in
+    double quotes may hold dots, and a doubled quote inside it is one quote; a trailing dot is dropped; every part is
+    taken verbatim, case, whitespace and keywords included; an empty part, an unterminated quote or a quote in the
+    wrong place raise the engine's ParserException.
+    """
+    return _duckdb._name_components(text)
 
 
 def parse_expressions(text: str) -> list[str]:

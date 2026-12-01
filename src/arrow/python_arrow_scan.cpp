@@ -93,12 +93,7 @@ void OnInterpreterExit() {
 	auto results = engine::Result::Live();
 	{
 		nb::gil_scoped_release release;
-		for (auto &result : results) {
-			try {
-				result->EndIfRunning();
-			} catch (...) { // NOLINT: a result that fails to end must not keep the others running
-			}
-		}
+		engine::Result::EndAtExit(results);
 		// Not bounded: a call let in may need the GIL again before it returns, which it never gets once the
 		// interpreter finalizes, so a slow source delays the exit instead of hanging it.
 		while (calls_in_flight.load() > 0) {
@@ -472,9 +467,9 @@ unique_ptr<NodeStatistics> PythonArrowScanCardinality(ClientContext &context, co
 
 //! Offers each predicate the walker can carry exactly to the source; one it accepts leaves the plan, which is why only
 //! a True answer accepts. The optimizer may call this more than once, each time with the predicates still in the plan.
-void PythonArrowScanPushdown(ClientContext &context, LogicalGet &get, FunctionData *bind_data_p,
+void PythonArrowScanPushdown(ClientContext &context, LogicalGet &get, optional_ptr<const FunctionData>,
                              vector<unique_ptr<Expression>> &filters) {
-	auto &bind_data = bind_data_p->Cast<PythonArrowScanBindData>();
+	auto &bind_data = get.bind_data.write().Cast<PythonArrowScanBindData>();
 	if (filters.empty()) {
 		return;
 	}
@@ -831,6 +826,8 @@ void RegisterPythonArrowScan(DatabaseInstance &db) {
 	function.projection_pushdown = true;
 	function.filter_pushdown = false;
 	function.filter_prune = false;
+	// A Python source can hand out a one-shot stream or count its exports, so every execution reads it again
+	function.stability = FunctionStability::VOLATILE;
 
 	TableFunctionSet set(function.name);
 	set.AddFunction(std::move(function));

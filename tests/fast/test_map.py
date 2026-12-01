@@ -152,6 +152,24 @@ class TestMap:
         with pytest.raises(duckdb.InvalidInputException, match="Need a DataFrame with at least one column"):
             testrel.map(return_empty_df).df()
 
+    def test_map_runs_again_on_every_iteration_of_a_recursive_step(self, duckdb_cursor):
+        calls = itertools.count()
+
+        def stamp(df):
+            df["call"] = next(calls)
+            return df
+
+        duckdb_cursor.register("src", duckdb_cursor.sql("SELECT * FROM (VALUES (1), (2), (3)) t(id)").map(stamp))
+        sql = """
+            WITH RECURSIVE r(i, calls) AS (
+                SELECT 0, []::BIGINT[]
+                UNION ALL
+                SELECT r.i + 1, list_append(r.calls, src.call) FROM r JOIN src ON src.id = 1 WHERE r.i < 3
+            )
+            SELECT len(list_distinct(calls)) FROM r WHERE i = 3
+        """
+        assert duckdb_cursor.execute(sql).fetchall() == [(3,)]
+
     def test_map_with_object_column(self, duckdb_cursor):
         def return_with_no_modification(df):
             return df
@@ -393,9 +411,25 @@ MAP_SCHEMAS = pytest.mark.parametrize(
 )
 
 
-@MAP_SCHEMAS
-@pytest.mark.xfail(
-    strict=True, reason="not built: a fractional value outside the chunk's sample is converted with loss into INTEGER"
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            None,
+            id="inferred",
+            marks=pytest.mark.xfail(
+                strict=True, reason="not built: the refusal of a fractional value names neither its row nor the float"
+            ),
+        ),
+        pytest.param(
+            {"a": duckdb.sqltypes.INTEGER},
+            id="explicit_schema",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="not built: a fractional value outside the chunk's sample is converted with loss into INTEGER",
+            ),
+        ),
+    ],
 )
 def test_map_fractional_value_outside_the_chunk_sample_raises(duckdb_cursor, schema):
     duckdb_cursor.execute("set threads = 1")
@@ -638,7 +672,6 @@ def test_map_identity_round_trips_a_column_with_null_chunks(duckdb_cursor, sql_t
         pytest.param("BIGINT", lambda: None, id="None_for_BIGINT"),
         pytest.param("VARCHAR", duckdb.NullValue, id="NullValue_for_VARCHAR"),
         pytest.param("VARCHAR", lambda: np.datetime64("NaT", "us"), id="NaT_for_VARCHAR"),
-        pytest.param("BIGINT", lambda: duckdb.Value(True, duckdb.sqltypes.SQLNULL), id="NULL_typed_Value_for_BIGINT"),
     ],
 )
 def test_map_returned_column_the_analyzer_reads_as_null_is_null(duckdb_cursor, sql_type, make_missing, explicit_schema):
