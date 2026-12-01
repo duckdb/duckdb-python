@@ -5,6 +5,7 @@
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/nanoarrow/nanoarrow.hpp"
 #include "duckdb/common/enums/query_result_state.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
@@ -196,7 +197,13 @@ unique_ptr<typename FORMAT::T> Result::FetchStreamUnit(const InterruptCheck &che
 			return nullptr;
 		}
 		if (query_state == QueryResultState::EXECUTION_ERROR) {
-			typed.GetErrorObject().Throw();
+			// An engine error ends the query, as on the other paths that drive it; its stream already closed itself
+			try {
+				typed.GetErrorObject().Throw();
+			} catch (...) {
+				CloseAfterFailure(std::current_exception());
+				throw;
+			}
 		}
 		check();
 		query_state = typed.ExecuteTask();
@@ -216,12 +223,6 @@ shared_ptr<ClientContext> Result::TryGetContext() const {
 		throw ConnectionException("Connection has already been closed");
 	}
 	return context;
-}
-
-void Result::Retain(const InterruptCheck &check) {
-	DUCKDB_PY_ASSERT_GIL_RELEASED();
-	auto claim = ClaimWhileRunning();
-	RetainClaimed(check);
 }
 
 void Result::CloseAfterFailure(std::exception_ptr error) noexcept {
@@ -271,6 +272,7 @@ void Result::RetainClaimed(const InterruptCheck &check) {
 	if (state != State::PENDING) {
 		return;
 	}
+	D_ASSERT(connection_state->Claimed());
 	try {
 		Complete(*handle, check);
 		CaptureMetadata();
@@ -281,17 +283,12 @@ void Result::RetainClaimed(const InterruptCheck &check) {
 	state = State::RETAINED;
 }
 
-void Result::Settle(const InterruptCheck &check) {
-	DUCKDB_PY_ASSERT_GIL_RELEASED();
-	auto claim = ClaimWhileRunning();
-	SettleClaimed(check);
-}
-
 void Result::SettleClaimed(const InterruptCheck &check) {
 	DUCKDB_PY_ASSERT_GIL_RELEASED();
 	if (state != State::PENDING) {
 		return;
 	}
+	D_ASSERT(connection_state->Claimed());
 	if (CompletesBeforeReturning()) {
 		RetainClaimed(check);
 		return;
@@ -375,10 +372,16 @@ unique_ptr<ArrowArrayWrapper> Result::FetchArray(const InterruptCheck &check) {
 
 unique_ptr<ColumnDataCollection> Result::TakeChunks(const InterruptCheck &check) {
 	DUCKDB_PY_ASSERT_GIL_RELEASED();
-	D_ASSERT(!format.IsArrow());
 	ThrowIfFailed();
 	// Claimed only while the query can still run engine work: rows already in the client need no connection
 	auto claim = ClaimWhileRunning();
+	return TakeChunksClaimed(check);
+}
+
+unique_ptr<ColumnDataCollection> Result::TakeChunksClaimed(const InterruptCheck &check) {
+	DUCKDB_PY_ASSERT_GIL_RELEASED();
+	D_ASSERT(!format.IsArrow());
+	ThrowIfFailed();
 	if (state == State::PENDING) {
 		RetainClaimed(check);
 	}
@@ -448,9 +451,13 @@ void Result::CopyArrowSchema(ArrowSchema &out) const {
 }
 
 void Result::BuildArrowSchema(const vector<string> &schema_names, ArrowSchema &out) const {
+	ConnectionClaim claim(*connection_state, *TryGetContext());
+	BuildArrowSchemaClaimed(schema_names, out);
+}
+
+void Result::BuildArrowSchemaClaimed(const vector<string> &schema_names, ArrowSchema &out) const {
 	auto context = TryGetContext();
 	auto properties = client_properties;
-	ConnectionClaim claim(*connection_state, *context);
 	context->RunFunctionInTransaction(
 	    [&]() { ArrowConverter::ToArrowSchema(&out, Types(), schema_names, properties); });
 }
@@ -507,37 +514,67 @@ void Result::Close() {
 	state = State::CLOSED;
 }
 
-void Result::EndIfRunning() {
+void Result::EndAtExit(const vector<shared_ptr<Result>> &results) {
 	DUCKDB_PY_ASSERT_GIL_RELEASED();
-	auto context = context_owner.lock();
-	if (!context) {
-		return;
-	}
-	// A claim another thread holds is waited for one second after interrupting its query; past that, closing
-	// unclaimed beats hanging the exit
-	unique_ptr<ConnectionClaim> claim;
-	auto try_claim = [&]() {
-		try {
-			claim = make_uniq<ConnectionClaim>(*connection_state, *context);
-		} catch (ResourceInUseException &) { // NOLINT: another thread holds the claim
-		}
-		return claim != nullptr;
+	struct Ending {
+		Result &result;
+		shared_ptr<ClientContext> context;
+		bool unclaimable = false;
 	};
-	if (!try_claim()) {
-		if (!Running()) {
-			return;
+	vector<Ending> running;
+	for (auto &result : results) {
+		auto context = result->context_owner.lock();
+		if (!context) {
+			continue;
 		}
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-		do {
+		if (result->state == State::PENDING || result->state == State::STREAMING) {
+			// Only a query that may still run; a compare and swap without a lock, so it reaches a query whose thread
+			// holds the context lock in a task
 			context->Interrupt();
-			if (std::chrono::steady_clock::now() >= deadline) {
-				break;
-			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		} while (!try_claim());
+			running.push_back({*result, std::move(context), false});
+		}
 	}
-	if (Running()) {
-		Close();
+	// One claim per connection, since its results share it; one second for the whole hook, since a claim another
+	// thread holds frees only when that thread's call ends
+	unordered_map<ConnectionState *, unique_ptr<ConnectionClaim>> claims;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+	while (true) {
+		bool waiting = false;
+		for (auto &entry : running) {
+			auto &claim = claims[entry.result.connection_state.get()];
+			if (claim || entry.unclaimable) {
+				continue;
+			}
+			try {
+				claim = make_uniq<ConnectionClaim>(*entry.result.connection_state, *entry.context);
+			} catch (ResourceInUseException &) { // NOLINT: another thread holds the claim
+				waiting = true;
+			} catch (...) { // NOLINT: a result that cannot be claimed must not keep the others from ending
+				entry.unclaimable = true;
+			}
+		}
+		if (!waiting || std::chrono::steady_clock::now() >= deadline) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	for (auto &entry : running) {
+		// Left open when its claim never freed: closing would wait for the context lock, held through a task that no
+		// interrupt reaches, such as a blocking read
+		if (!claims[entry.result.connection_state.get()]) {
+			continue;
+		}
+		// Under the claim no other call can complete the query, so a result that completed while the hook waited is
+		// not closed
+		if (entry.result.state == State::PENDING || entry.result.state == State::STREAMING) {
+			try {
+				entry.result.Close();
+			} catch (...) { // NOLINT: a result that fails to end must not keep the others running
+			}
+		}
+		// The engine clears the flag only when a statement or a transaction begins, and a later exit handler can bind
+		// inside an open transaction before either
+		entry.context->ClearInterrupt();
 	}
 }
 

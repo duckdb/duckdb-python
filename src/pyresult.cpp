@@ -114,16 +114,16 @@ unique_ptr<DataChunk> DuckDBPyResult::TakeBufferedRows() {
 	return remainder;
 }
 
-unique_ptr<ColumnDataCollection> DuckDBPyResult::TakeRows(const engine::InterruptCheck &check) {
+unique_ptr<ColumnDataCollection> DuckDBPyResult::TakeRowsClaimed(const engine::InterruptCheck &check) {
 	if (Empty()) {
-		throw InternalException("TakeRows called without a result object");
+		throw InternalException("TakeRowsClaimed called without a result object");
 	}
 	auto buffered = TakeBufferedRows();
 	unique_ptr<ColumnDataCollection> rows;
 	{
 		DUCKDB_PY_ASSERT_GIL_HELD();
 		nb::gil_scoped_release release;
-		auto taken = result->TakeChunks(check);
+		auto taken = result->TakeChunksClaimed(check);
 		if (!buffered) {
 			return taken;
 		}
@@ -225,15 +225,11 @@ void DuckDBPyResult::FillNumpy(nb::dict &res, idx_t col_idx, NumpyResultConversi
 	if (GetTypes()[col_idx].id() == LogicalTypeId::ENUM) {
 		auto &import_cache = *DuckDBPyConnection::ImportCache();
 		auto pandas_categorical = import_cache.pandas.Categorical();
-		auto categorical_dtype = import_cache.pandas.CategoricalDtype();
-		if (!pandas_categorical || !categorical_dtype) {
+		if (!pandas_categorical) {
 			throw InvalidInputException("'pandas' is required for this operation but it was not installed");
 		}
-
-		// first we (might) need to create the categorical type
 		if (categories_type.find(col_idx) == categories_type.end()) {
-			// Equivalent to: pandas.CategoricalDtype(['a', 'b'], ordered=True)
-			categories_type[col_idx] = categorical_dtype(categories[col_idx], true);
+			categories_type[col_idx] = EnumCategoricalDtype(GetTypes()[col_idx]);
 		}
 		// Equivalent to: pandas.Categorical.from_codes(codes=[0, 1, 0, 1], dtype=dtype)
 		res[name] = pandas_categorical.attr("from_codes")(conversion.ToArray(col_idx),
@@ -243,22 +239,6 @@ void DuckDBPyResult::FillNumpy(nb::dict &res, idx_t col_idx, NumpyResultConversi
 		}
 	} else {
 		res[name] = conversion.ToArray(col_idx);
-	}
-}
-
-void InsertCategory(const vector<LogicalType> &types, unordered_map<idx_t, nb::list> &categories) {
-	for (idx_t col_idx = 0; col_idx < types.size(); col_idx++) {
-		auto &type = types[col_idx];
-		if (type.id() == LogicalTypeId::ENUM) {
-			// It's an ENUM type, in addition to converting the codes we must convert the categories
-			if (categories.find(col_idx) == categories.end()) {
-				auto &categories_list = EnumType::GetValuesInsertOrder(type);
-				auto categories_size = EnumType::GetSize(type);
-				for (idx_t i = 0; i < categories_size; i++) {
-					categories[col_idx].append(nb::cast(categories_list.GetValue(i).ToString()));
-				}
-			}
-		}
 	}
 }
 
@@ -313,7 +293,6 @@ nb::dict DuckDBPyResult::FetchNumpyInternal(bool chunked, idx_t vectors_per_chun
 			}
 			conversion.Append(*chunk);
 		}
-		InsertCategory(GetTypes(), categories);
 
 		// now that we have materialized the result in contiguous arrays, construct the actual NumPy arrays or
 		// categorical types
@@ -501,23 +480,32 @@ duckdb::pyarrow::Table DuckDBPyResult::FetchArrowTable(const idx_t rows_per_batc
 	}
 	RequireArrowFormat(*result);
 	return RunWithArrowSchema<duckdb::pyarrow::Table>(
-	    [&](const ArrowSchema &schema) -> duckdb::pyarrow::Table {
-		    auto pyarrow_schema = pyarrow::ToPyArrowSchema(schema);
-		    vector<unique_ptr<ArrowArrayWrapper>> arrays;
-		    {
-			    DUCKDB_PY_ASSERT_GIL_HELD();
-			    nb::gil_scoped_release release;
-			    arrays = result->TakeArrays(DuckDBPyConnection::CheckSignals);
-		    }
-		    nb::list batches;
-		    for (auto &array : arrays) {
-			    ArrowArray data;
-			    array->MoveTo(data);
-			    TransformDuckToArrowChunk(pyarrow_schema, data, batches);
-		    }
-		    return pyarrow::ToArrowTable(std::move(batches), pyarrow_schema);
-	    },
-	    to_polars);
+	    [&](const ArrowSchema &schema) -> duckdb::pyarrow::Table { return ConvertToArrowTable(schema); }, to_polars);
+}
+
+duckdb::pyarrow::Table DuckDBPyResult::FetchArrowTable(ArrowSchema &schema) {
+	if (Empty()) {
+		throw InvalidInputException("There is no query result");
+	}
+	RequireArrowFormat(*result);
+	return ConvertToArrowTable(schema);
+}
+
+duckdb::pyarrow::Table DuckDBPyResult::ConvertToArrowTable(const ArrowSchema &schema) {
+	auto pyarrow_schema = pyarrow::ToPyArrowSchema(schema);
+	vector<unique_ptr<ArrowArrayWrapper>> arrays;
+	{
+		DUCKDB_PY_ASSERT_GIL_HELD();
+		nb::gil_scoped_release release;
+		arrays = result->TakeArrays(DuckDBPyConnection::CheckSignals);
+	}
+	nb::list batches;
+	for (auto &array : arrays) {
+		ArrowArray data;
+		array->MoveTo(data);
+		TransformDuckToArrowChunk(pyarrow_schema, data, batches);
+	}
+	return pyarrow::ToArrowTable(std::move(batches), pyarrow_schema);
 }
 
 void DuckDBPyResult::CheckBatchSize(idx_t rows_per_batch) {
@@ -652,13 +640,18 @@ struct ArrowArrayStreamGuard {
 
 } // namespace
 
-ArrowArrayStream DuckDBPyResult::FetchArrowArrayStream(idx_t rows_per_batch) {
+ArrowArrayStream DuckDBPyResult::FetchArrowArrayStream(idx_t rows_per_batch, ArrowSchema *prebuilt) {
 	RequireArrowFormat(*result);
 	auto state = make_uniq<ArrowStreamState>();
-	if (names_override.empty()) {
-		result->CopyArrowSchema(state->cached_schema);
+	if (prebuilt) {
+		state->cached_schema = *prebuilt;
+		prebuilt->release = nullptr;
 	} else {
-		result->BuildArrowSchema(IdentifiersToStrings(names_override), state->cached_schema);
+		// A result with its own names comes with a prebuilt schema, see ResultAsArrow
+		if (!names_override.empty()) {
+			throw InternalException("Arrow stream over a result with its own names and no schema built for them");
+		}
+		result->CopyArrowSchema(state->cached_schema);
 	}
 	state->result = std::move(result);
 	current_chunk.reset();
@@ -674,13 +667,22 @@ ArrowArrayStream DuckDBPyResult::FetchArrowArrayStream(idx_t rows_per_batch) {
 }
 
 duckdb::pyarrow::RecordBatchReader DuckDBPyResult::FetchRecordBatchReader(idx_t rows_per_batch) {
+	return ImportRecordBatchReader(nullptr, rows_per_batch);
+}
+
+duckdb::pyarrow::RecordBatchReader DuckDBPyResult::FetchRecordBatchReader(ArrowSchema &schema, idx_t rows_per_batch) {
+	return ImportRecordBatchReader(&schema, rows_per_batch);
+}
+
+duckdb::pyarrow::RecordBatchReader DuckDBPyResult::ImportRecordBatchReader(ArrowSchema *prebuilt,
+                                                                           idx_t rows_per_batch) {
 	if (Empty()) {
 		throw InvalidInputException("There is no query result");
 	}
 	CheckBatchSize(rows_per_batch);
 	auto pyarrow_lib_module = nb::module_::import_("pyarrow").attr("lib");
 	auto record_batch_reader_func = pyarrow_lib_module.attr("RecordBatchReader").attr("_import_from_c");
-	ArrowArrayStreamGuard guard {FetchArrowArrayStream(rows_per_batch)};
+	ArrowArrayStreamGuard guard {FetchArrowArrayStream(rows_per_batch, prebuilt)};
 	nb::object record_batch_reader = record_batch_reader_func((uint64_t)&guard.stream); // NOLINT
 	return nb::cast<duckdb::pyarrow::RecordBatchReader>(record_batch_reader);
 }
@@ -701,7 +703,7 @@ nb::object DuckDBPyResult::FetchArrowCapsule(const idx_t rows_per_batch) {
 		throw InvalidInputException("There is no query result");
 	}
 	CheckBatchSize(rows_per_batch);
-	auto inner_stream = FetchArrowArrayStream(rows_per_batch);
+	auto inner_stream = FetchArrowArrayStream(rows_per_batch, nullptr);
 	auto arrow_stream = new ArrowArrayStream();
 	*arrow_stream = inner_stream;
 	return nb::capsule(arrow_stream, "arrow_array_stream", ArrowArrayStreamPyCapsuleDestructor);

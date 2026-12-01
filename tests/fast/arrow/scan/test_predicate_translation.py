@@ -115,7 +115,7 @@ SHAPES = [
     ),
     p("r::DOUBLE = 1.5", ("(r = 1.5)", '("r" = 1.5::DOUBLE)'), id="float-widening-cast-equality-dropped"),
     p("r::DOUBLE <> 1.5", ("(r != 1.5)", '("r" != 1.5::DOUBLE)'), id="float-widening-cast-inequality-dropped"),
-    # BETWEEN, read through the bound inclusivity flags
+    # BETWEEN, read through the bound inclusivity flags; an exclusive bound prints as two comparisons
     p("n BETWEEN 3 AND 6", ("(n BETWEEN 3 AND 6)", '(("n" >= 3) AND ("n" <= 6))'), id="between"),
     p("n > 1 AND n < 8", ("((n > 1) AND (n < 8))", '(("n" > 1) AND ("n" < 8))'), id="exclusive-range-folded"),
     p("n >= 1 AND n < 8", ("((n >= 1) AND (n < 8))", '(("n" >= 1) AND ("n" < 8))'), id="half-open-range-folded"),

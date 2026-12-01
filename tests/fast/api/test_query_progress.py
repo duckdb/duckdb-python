@@ -182,3 +182,44 @@ def test_a_jupyter_kernel_shows_the_progress_bar_as_a_widget():
     # Read before the SET of progress_bar_time, which switches the bar on by itself
     assert "enabled True" in child.stdout.splitlines(), child.stdout
     assert "shown ['FloatProgress']" in child.stdout.splitlines(), child.stdout
+
+
+_MAIN_STATE = """
+import sys
+import types
+
+state = sys.argv[1]
+if state == "none":
+    sys.modules["__main__"] = None
+elif state == "without_file":
+    sys.modules["__main__"] = types.ModuleType("__main__")
+else:
+    del sys.modules["__main__"]
+sys.path[:0] = sys.argv[2:]
+import duckdb
+
+print("enabled", duckdb.connect().execute("SELECT current_setting('enable_progress_bar')").fetchone()[0])
+print("main", "__main__" in sys.modules)
+"""
+
+
+@pytest.mark.parametrize(
+    ("state", "stray_main_on_path", "expected"),
+    [
+        ("removed", False, ["enabled False", "main False"]),
+        ("removed", True, ["enabled False", "main False"]),
+        ("none", False, ["enabled False", "main True"]),
+        ("without_file", False, ["enabled True", "main True"]),
+    ],
+)
+def test_main_module_state_at_import(tmp_path, state, stray_main_on_path, expected):
+    # Some hosts, such as the Azure Functions worker, remove __main__ from sys.modules; the client must neither fail
+    # to import nor run a __main__.py found on sys.path, and treats a missing or None entry as not interactive.
+    (tmp_path / "__main__.py").write_text("print('stray main ran')\n")
+    path = [str(tmp_path)] if stray_main_on_path else []
+    child = subprocess.run(
+        [sys.executable, "-c", _MAIN_STATE, state, *path], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert child.returncode == 0, child.stderr
+    reported = [line for line in child.stdout.splitlines() if line.startswith(("enabled", "main", "stray"))]
+    assert reported == expected

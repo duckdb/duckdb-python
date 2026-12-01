@@ -1,5 +1,7 @@
 #include "duckdb_python/pyconnection/pyconnection.hpp"
 
+#include "duckdb/common/identifier.hpp"
+
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/arrow/arrow.hpp"
 #include "duckdb/common/types.hpp"
@@ -52,6 +54,8 @@ struct DuckDBPyModuleState {
 	std::shared_ptr<PythonImportCache> import_cache;
 	//! The single-use Arrow readers that have handed out their stream, by identity and held weakly
 	unique_ptr<PyObjectHolder> consumed_arrow_readers;
+	//! The DuckDB type id of each of numpy's own scalar classes converted so far; only Cleanup clears it
+	unique_ptr<PyObjectHolder> numpy_scalar_types;
 	//! Held rather than imported on use, since an import fails once the package has left sys.modules
 	unique_ptr<PyObjectHolder> arrow_sources_adapt;
 	unique_ptr<PyObjectHolder> arrow_sources_nodes;
@@ -183,7 +187,7 @@ void DbapiResult::Supersede() {
 	}
 }
 
-unique_ptr<ColumnDataCollection> DbapiResult::TakeRows(vector<Identifier> &names) {
+unique_ptr<ColumnDataCollection> DbapiResult::TakeRowsClaimed(vector<Identifier> &names) {
 	if (!result) {
 		return nullptr;
 	}
@@ -191,7 +195,7 @@ unique_ptr<ColumnDataCollection> DbapiResult::TakeRows(vector<Identifier> &names
 	// failure must leave the result read out rather than reporting its error at every later fetch
 	auto taken = std::move(result);
 	names = taken->ResultNames();
-	return taken->TakeRows(DuckDBPyConnection::CheckSignals);
+	return taken->TakeRowsClaimed(DuckDBPyConnection::CheckSignals);
 }
 
 void DbapiResult::Abort() {
@@ -209,9 +213,10 @@ void DuckDBPyConnection::DetectEnvironment() {
 	int minor = nb::cast<int>(version_info.attr("minor"));
 	GetModuleState().formatted_python_version = std::to_string(major) + "." + std::to_string(minor);
 
-	// If __main__ does not have a __file__ attribute, we are in interactive mode
-	auto main_module = nb::module_::import_("__main__");
-	if (nb::hasattr(main_module, "__file__")) {
+	// If __main__ does not have a __file__ attribute, we are in interactive mode. It is read from sys.modules, not
+	// imported: some hosts remove it, and an import would then search sys.path, raise or run a stray __main__.py.
+	auto main_module = sys.attr("modules").attr("get")("__main__", nb::none());
+	if (main_module.is_none() || nb::hasattr(main_module, "__file__")) {
 		return;
 	}
 	GetModuleState().environment = PythonEnvironmentType::INTERACTIVE;
@@ -333,6 +338,10 @@ static void InitializeConnectionMethods(nb::class_<DuckDBPyConnection> &m) {
 	      "Synchronizes data in the write-ahead log (WAL) to the database data file (no-op for in-memory connections)");
 	m.def("append", &DuckDBPyConnection::Append, "Append the passed DataFrame to the named table",
 	      nb::arg("table_name"), nb::arg("df"), nb::kw_only(), nb::arg("by_name") = false);
+	m.def("_register_declared", &DuckDBPyConnection::RegisterDeclared,
+	      "Register a DataFrame as a view whose object columns take the given types instead of types sampled from the "
+	      "values",
+	      nb::arg("view_name"), nb::arg("df"), nb::arg("types"));
 	m.def(
 	    "appender", &DuckDBPyConnection::CreateAppender,
 	    "Create an appender that buffers rows and inserts, upserts, updates or deletes them in the named table at each "
@@ -368,18 +377,15 @@ void DuckDBPyConnection::UnregisterFilesystem(const nb::str &name) {
 	fs.ExtractSubSystem(nb::cast<std::string>(name));
 }
 
-void DuckDBPyConnection::RegisterFilesystem(nb::object filesystem) {
-	nb::gil_scoped_acquire gil;
-
-	auto &database = con.GetDatabase();
+//! The engine side file system over an fsspec object, with the Python reads done: the registration itself then runs
+//! no Python
+static unique_ptr<PythonFilesystem> WrapFilesystem(const nb::object &filesystem) {
 	// Import fsspec here (a normal, throwing context) so a missing install surfaces as ModuleNotFoundError, rather
 	// than terminating inside the noexcept AbstractFileSystem type check (which nanobind cannot let throw).
 	auto abstract_filesystem = nb::module_::import_("fsspec").attr("AbstractFileSystem");
 	if (filesystem.is_none() || !duckdb::PyUtil::IsInstance(filesystem, abstract_filesystem)) {
 		throw InvalidInputException("Bad filesystem instance");
 	}
-
-	auto &fs = VirtualFileSystem::Get(*database.instance);
 
 	// nb::object (not auto, which deduces an accessor): nb::str(protocol) below is an ambiguous overload on MSVC.
 	nb::object protocol = filesystem.attr("protocol");
@@ -395,8 +401,13 @@ void DuckDBPyConnection::RegisterFilesystem(nb::object filesystem) {
 			protocols.push_back(nb::cast<std::string>(nb::str(sub_protocol)));
 		}
 	}
+	return make_uniq<PythonFilesystem>(std::move(protocols), nb::borrow<AbstractFileSystem>(filesystem));
+}
 
-	fs.RegisterSubSystem(make_uniq<PythonFilesystem>(std::move(protocols), nb::borrow<AbstractFileSystem>(filesystem)));
+void DuckDBPyConnection::RegisterFilesystem(nb::object filesystem) {
+	nb::gil_scoped_acquire gil;
+	auto wrapped = WrapFilesystem(filesystem);
+	VirtualFileSystem::Get(*con.GetDatabase().instance).RegisterSubSystem(std::move(wrapped));
 }
 
 nb::list DuckDBPyConnection::ListFilesystems() {
@@ -633,7 +644,7 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::ExecuteMany(const nb::ob
 		throw InvalidInputException("executemany() does not take a template string; call execute() with a template for "
 		                            "each row, or pass a str with the parameter sets");
 	}
-	ConnectionLockGuard conn_lock(*this);
+	ConnectionLockGuard conn_lock(*this, IfHeld::REFUSE);
 	if (params_p.is_none()) {
 		params_p = nb::list();
 	}
@@ -774,6 +785,31 @@ identifier_map_t<BoundParameterData> TransformPreparedParameters(ClientContext &
 	return named_values;
 }
 
+//! Submits through submit under the claim the caller holds, then runs the result to its first unit or, when
+//! retain is set, to its end; a statement that expanded to nothing refuses the parameters it was given. A failure
+//! ends the query here, with the GIL released, since ending a pending query waits for its tasks
+template <class SUBMIT>
+static shared_ptr<engine::Result> SubmitAndDrive(engine::StatementGroup &statements, bool parameters_given, bool retain,
+                                                 SUBMIT &&submit) {
+	DUCKDB_PY_ASSERT_GIL_RELEASED();
+	shared_ptr<engine::Result> res = submit();
+	try {
+		if (parameters_given && ExpandedToNothing(*res)) {
+			statements.RefuseParametersClaimed();
+		}
+		statements.ReleaseIfReplaced(*res);
+		if (retain) {
+			res->RetainClaimed(DuckDBPyConnection::CheckSignals);
+		} else {
+			res->SettleClaimed(DuckDBPyConnection::CheckSignals);
+		}
+	} catch (...) {
+		res->Close();
+		throw;
+	}
+	return res;
+}
+
 engine::Prepared DuckDBPyConnection::PrepareQuery(unique_ptr<SQLStatement> statement) {
 	auto session = EngineSession();
 	engine::Prepared prep;
@@ -807,38 +843,10 @@ shared_ptr<engine::Result> DuckDBPyConnection::ExecuteInternal(engine::Prepared 
 		DUCKDB_PY_ASSERT_GIL_HELD();
 		nb::gil_scoped_release release;
 		unique_lock<std::recursive_mutex> lock(py_connection_lock);
-
-		res = session.Submit(prep, named_values, engine::Format::Chunks());
-		if (parameters_given && ExpandedToNothing(*res)) {
-			try {
-				statements.RefuseParameters();
-			} catch (...) {
-				// Ended here, with the GIL released, since ending the pending query waits for its tasks
-				res->Close();
-				throw;
-			}
-		}
-		statements.ReleaseIfReplaced(*res);
-		res->Retain(CheckSignals);
-	}
-	return res;
-}
-
-shared_ptr<engine::Result> DuckDBPyConnection::PrepareAndSubmitInternal(unique_ptr<SQLStatement> statement,
-                                                                        nb::object params) {
-	if (params.is_none()) {
-		params = nb::list();
-	}
-	auto session = EngineSession();
-
-	auto named_values = TransformPreparedParameters(session.Context(), params);
-
-	shared_ptr<engine::Result> res;
-	{
-		DUCKDB_PY_ASSERT_GIL_HELD();
-		nb::gil_scoped_release release;
-		unique_lock<std::recursive_mutex> lock(py_connection_lock);
-		res = session.Submit(std::move(statement), named_values, engine::Format::Chunks());
+		// One claim from submission to the end of the run, so no other call finds the statement pending
+		auto claim = session.Claim();
+		res = SubmitAndDrive(statements, parameters_given, true,
+		                     [&]() { return session.SubmitClaimed(prep, named_values, engine::Format::Chunks()); });
 	}
 	return res;
 }
@@ -849,7 +857,7 @@ engine::StatementGroup DuckDBPyConnection::GetStatements(const nb::object &query
 		return engine::StatementGroup(EngineSession(), statement_obj.GetStatement());
 	}
 	if (nb::isinstance<nb::str>(query)) {
-		auto sql_query = nb::cast<std::string>(nb::str(query));
+		auto sql_query = TransformPythonString(nb::str(query));
 		return engine::StatementGroup(EngineSession(), sql_query);
 	}
 	throw InvalidInputException("Please provide either a DuckDBPyStatement or a string representing the query");
@@ -885,7 +893,7 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Execute(const nb::object
 		auto run = nb::module_::import_("duckdb._template").attr("execute");
 		return nb::cast<std::shared_ptr<DuckDBPyConnection>>(run(shared_from_this(), query, params));
 	}
-	ConnectionLockGuard conn_lock(*this);
+	ConnectionLockGuard conn_lock(*this, IfHeld::REFUSE);
 
 	auto statements = GetStatements(query);
 	auto parameters_given = HasParameters(params);
@@ -895,36 +903,50 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Execute(const nb::object
 		RefuseParameters(statements);
 	}
 	shared_ptr<engine::Result> res;
+	bool registered = false;
 	if (last_statement) {
-		res = PrepareAndSubmitInternal(std::move(last_statement), std::move(params));
-		if (parameters_given && ExpandedToNothing(*res)) {
-			try {
-				RefuseParameters(statements);
-			} catch (...) {
-				// Ending the pending query waits for its tasks, so the GIL is released for it
-				duckdb::PyUtil::GilReleaseIfHeld release;
-				res->Close();
-				throw;
-			}
+		if (params.is_none()) {
+			params = nb::list();
 		}
-	}
-	{
+		auto session = EngineSession();
+		auto named_values = TransformPreparedParameters(session.Context(), params);
+		// Converting the parameters runs their Python code, which may have run its own statement on this connection
+		// from this thread; that result gives way to this call's, as any earlier result does
+		SupersedeResult(false);
 		DUCKDB_PY_ASSERT_GIL_HELD();
 		nb::gil_scoped_release release;
 		unique_lock<std::recursive_mutex> lock(py_connection_lock);
-		if (res) {
-			statements.ReleaseIfReplaced(*res);
-			res->Settle(CheckSignals);
-		}
-		res = statements.Choose(std::move(res));
+		// One claim from submission to settling and on to the registration of the result, so no other call finds
+		// the statement pending, and one that takes the claim next meets the registered result and gets the
+		// client's refusal
+		auto claim = session.Claim();
+		res = SubmitAndDrive(statements, parameters_given, false, [&]() {
+			return session.SubmitClaimed(std::move(last_statement), named_values, engine::Format::Chunks());
+		});
+		registered = RegisterResult(statements.Choose(std::move(res)));
+	} else {
+		DUCKDB_PY_ASSERT_GIL_HELD();
+		nb::gil_scoped_release release;
+		unique_lock<std::recursive_mutex> lock(py_connection_lock);
+		registered = RegisterResult(statements.Choose(nullptr));
 	}
-	if (!res) {
+	if (!registered) {
 		// TODO: should we throw?
 		return nullptr;
 	}
-	auto py_result = std::make_shared<DuckDBPyResult>(std::move(res));
-	con.SetResult(std::make_unique<DbapiResult>(std::move(py_result)));
 	return shared_from_this();
+}
+
+bool DuckDBPyConnection::RegisterResult(shared_ptr<engine::Result> res) {
+	DUCKDB_PY_ASSERT_GIL_RELEASED();
+	if (!res) {
+		return false;
+	}
+	// The call superseded the earlier result, and the one its parameter code may have registered, before the claim,
+	// so nothing that needs the GIL is destroyed here
+	D_ASSERT(!con.HasResult());
+	con.SetResult(make_uniq<DbapiResult>(std::make_shared<DuckDBPyResult>(std::move(res))));
+	return true;
 }
 
 std::unique_ptr<DuckDBPyAppender> DuckDBPyConnection::CreateAppender(const string &table,
@@ -939,16 +961,45 @@ std::unique_ptr<DuckDBPyAppender> DuckDBPyConnection::CreateQueryAppender(const 
 	return DuckDBPyAppender::ForQuery(shared_from_this(), dml, columns, source);
 }
 
+//! The table column each frame column is inserted into: by position over the insertable columns, or by the name
+//! the INSERT matches, as an identifier; a frame column without a table column stays undeclared and the INSERT
+//! reports the mismatch
+static vector<LogicalType> AppendTargetTypes(const vector<std::pair<string, LogicalType>> &table_columns,
+                                             const vector<string> &frame_columns, bool by_name) {
+	vector<LogicalType> types(frame_columns.size(), LogicalType::INVALID);
+	for (idx_t i = 0; i < frame_columns.size(); i++) {
+		if (!by_name) {
+			if (i < table_columns.size()) {
+				types[i] = table_columns[i].second;
+			}
+			continue;
+		}
+		for (auto &column : table_columns) {
+			if (Identifier(column.first) == Identifier(frame_columns[i])) {
+				types[i] = column.second;
+				break;
+			}
+		}
+	}
+	return types;
+}
+
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Append(const string &name, const PandasDataFrame &value,
                                                                bool by_name) {
-	RegisterPythonObject("__append_df", value);
+	vector<string> column_names;
+	for (auto column : value.attr("columns")) {
+		column_names.push_back(nb::cast<std::string>(nb::str(column)));
+	}
+	vector<LogicalType> declared_types;
+	auto table_columns = DuckDBPySeam::InsertableColumns(*this, name);
+	if (!table_columns.empty()) {
+		declared_types = AppendTargetTypes(table_columns, column_names, by_name);
+	}
+	con.GetConnection();
+	auto source = DuckDBPySeam::RegisterSource(*this, value, "__append_df", std::move(declared_types));
+	RegisterSourceView("__append_df", *source);
 	string columns = "";
 	if (by_name) {
-		auto df_columns = value.attr("columns");
-		vector<string> column_names;
-		for (auto column : df_columns) {
-			column_names.push_back(nb::cast<std::string>(nb::str(column)));
-		}
 		columns += "(";
 		for (idx_t i = 0; i < column_names.size(); i++) {
 			auto &column = column_names[i];
@@ -1002,6 +1053,27 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::RegisterPythonObject(con
                                                                              const nb::object &python_object) {
 	con.GetConnection();
 	auto source = DuckDBPySeam::RegisterSource(*this, python_object, name);
+	RegisterSourceView(name, *source);
+	return shared_from_this();
+}
+
+std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::RegisterDeclared(const string &name, const PandasDataFrame &df,
+                                                                         const nb::list &types) {
+	nb::object columns = df.attr("columns");
+	if (nb::len(types) != nb::len(columns)) {
+		throw InvalidInputException("declared types: %d types given for a DataFrame of %d columns", nb::len(types),
+		                            nb::len(columns));
+	}
+	vector<LogicalType> declared_types;
+	for (auto type : types) {
+		if (type.is_none()) {
+			declared_types.push_back(LogicalType::INVALID);
+		} else {
+			declared_types.push_back(nb::cast<const DuckDBPyType &>(type).Type());
+		}
+	}
+	con.GetConnection();
+	auto source = DuckDBPySeam::RegisterSource(*this, df, name, std::move(declared_types));
 	RegisterSourceView(name, *source);
 	return shared_from_this();
 }
@@ -1474,7 +1546,7 @@ nb::dict DuckDBPyConnection::FetchTF() {
 }
 
 nb::object DuckDBPyConnection::ResultAsArrow(idx_t batch_size, bool reader) {
-	ConnectionLockGuard conn_lock(*this);
+	ConnectionLockGuard conn_lock(*this, IfHeld::REFUSE);
 	// Asked before the result, so a closed connection reports itself and not the slot its close emptied
 	auto session = EngineSession();
 	if (!con.HasResult()) {
@@ -1494,41 +1566,55 @@ nb::object DuckDBPyConnection::ResultAsArrow(idx_t batch_size, bool reader) {
 	// Imported before the engine checks, so no Python code runs between what they find and the take
 	nb::module_::import_("pyarrow");
 	auto held = con.GetResult().EngineResult();
-	{
-		DUCKDB_PY_ASSERT_GIL_HELD();
-		nb::gil_scoped_release release;
-		auto claim = session.Claim();
-		// The engine refuses an aborted transaction here under its own lock, and a running result keeps its
-		// transaction active, so the empty function neither begins nor commits anything the result depends on
-		session.Context().RunFunctionInTransaction([] {});
-		// Another open result, a relation's reader for one, would refuse the statement over the rows after the take;
-		// a running DB-API result is itself the one open result and the take drains it
-		if (held && !held->Running()) {
-			engine::VerifyNoOpenResult(session.Context());
-		}
-	}
-
-	vector<Identifier> names;
-	auto rows = con.GetResult().TakeRows(names);
-	if (!rows) {
-		return nb::none();
-	}
 	shared_ptr<engine::Result> arrow;
+	vector<Identifier> names;
+	// Released by the wrapper when a throw before the import into pyarrow leaves it unused; the import takes it over
+	ArrowSchemaWrapper schema;
 	{
-		DUCKDB_PY_ASSERT_GIL_HELD();
-		nb::gil_scoped_release release;
-		arrow = session.Submit(std::move(rows), names, format);
-		if (reader) {
-			arrow->Settle(DuckDBPyConnection::CheckSignals);
-		} else {
-			arrow->Retain(DuckDBPyConnection::CheckSignals);
+		// One claim from the checks through the take of the rows, the statement over them, its settle or retain and
+		// the schema build, so a refusal comes before the rows are taken and never loses them. The claim is a flag
+		// that never waits, so holding it while the GIL is held is safe
+		auto claim = session.Claim();
+		{
+			DUCKDB_PY_ASSERT_GIL_HELD();
+			nb::gil_scoped_release release;
+			// The engine refuses an aborted transaction here under its own lock, and a running result keeps its
+			// transaction active, so the empty function neither begins nor commits anything the result depends on
+			session.Context().RunFunctionInTransaction([] {});
+			// Another open result, a relation's reader for one, would refuse the statement over the rows after the
+			// take; a running DB-API result is itself the one open result and the take drains it
+			if (held && !held->Running()) {
+				engine::VerifyNoOpenResult(session.Context());
+			}
+		}
+
+		auto rows = con.GetResult().TakeRowsClaimed(names);
+		if (!rows) {
+			return nb::none();
+		}
+		auto schema_names = IdentifiersToStrings(names);
+		{
+			DUCKDB_PY_ASSERT_GIL_HELD();
+			nb::gil_scoped_release release;
+			arrow = session.SubmitClaimed(std::move(rows), names, format);
+			if (reader) {
+				arrow->SettleClaimed(DuckDBPyConnection::CheckSignals);
+			} else {
+				arrow->RetainClaimed(DuckDBPyConnection::CheckSignals);
+			}
+			// The converter reads the connection's settings and its catalog's types, so the schema is built here
+			arrow->BuildArrowSchemaClaimed(schema_names, schema.arrow_schema);
 		}
 	}
+	// The rows are retained, or the stream is settled, so the conversion into pyarrow holds the connection no longer
+	// and refuses no submitting call; a settled stream stays the connection's open result until it is read out, as a
+	// relation's reader does
+	conn_lock.DropSubmittingMark();
 	DuckDBPyResult converted(std::move(arrow), std::move(names));
 	if (reader) {
-		return nb::cast(converted.FetchRecordBatchReader(batch_size));
+		return nb::cast(converted.FetchRecordBatchReader(schema.arrow_schema, batch_size));
 	}
-	return nb::cast(converted.FetchArrowTable(batch_size, false));
+	return nb::cast(converted.FetchArrowTable(schema.arrow_schema));
 }
 
 identifier_map_t<Value> TransformPyConfigDict(const nb::dict &py_config_dict) {
@@ -1714,6 +1800,14 @@ nb::object DuckDBPyConnection::ConsumedArrowReaders() {
 	return readers->obj;
 }
 
+nb::object DuckDBPyConnection::NumpyScalarTypes() {
+	auto &types = GetModuleState().numpy_scalar_types;
+	if (!types) {
+		types = make_uniq<PyObjectHolder>(nb::dict());
+	}
+	return types->obj;
+}
+
 void DuckDBPyConnection::SetArrowSources(const nb::object &sources) {
 	auto adapt = sources.attr("adapt");
 	auto nodes = sources.attr("nodes");
@@ -1746,20 +1840,48 @@ nb::object DuckDBPyConnection::ArrowSourcesNodes() {
 	return ArrowSourcesPart(GetModuleState().arrow_sources_nodes);
 }
 
-ModifiedMemoryFileSystem &DuckDBPyConnection::GetObjectFileSystem() {
-	if (!internal_object_filesystem) {
-		D_ASSERT(!FileSystemIsRegistered("DUCKDB_INTERNAL_OBJECTSTORE"));
-		auto &import_cache_py = *ImportCache();
-		auto modified_memory_fs = import_cache_py.duckdb.filesystem.ModifiedMemoryFileSystem();
-		if (modified_memory_fs.ptr() == nullptr) {
-			throw InvalidInputException(
-			    "This operation could not be completed because required module 'fsspec' is not installed");
-		}
-		internal_object_filesystem = std::make_shared<ModifiedMemoryFileSystem>(modified_memory_fs());
-		auto &abstract_fs = reinterpret_cast<AbstractFileSystem &>(*internal_object_filesystem);
-		RegisterFilesystem(abstract_fs);
+ObjectStore::~ObjectStore() {
+	if (!filesystem) {
+		return;
 	}
-	return *internal_object_filesystem;
+	// The store dies with the database, on whatever thread drops the last connection, so the reference goes through
+	// the shutdown gate as the PythonFilesystem over the same object does
+	try {
+		PyUtil::QueryGil gil(nullptr);
+		filesystem->dec_ref();
+	} catch (...) { // NOLINT
+	}
+	// Leaked when the gate refused, as the reference can then no longer be dropped
+	filesystem->release();
+}
+
+ModifiedMemoryFileSystem &DuckDBPyConnection::GetObjectFileSystem() {
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	if (!object_store) {
+		auto &context = *con.GetConnection().context;
+		auto store = ObjectCache::GetObjectCache(context).GetOrCreate<ObjectStore>(ObjectStore::ObjectType());
+		// The GIL is the lock here: a mutex held while the Python file system is built would deadlock against a
+		// connection that took the GIL and waits for it. Building runs Python, which can hand the GIL to another
+		// connection doing the same, so every Python step comes first and the entry is checked again right before
+		// the engine registration, which runs no Python.
+		if (!store->filesystem) {
+			auto &import_cache_py = *ImportCache();
+			auto modified_memory_fs = import_cache_py.duckdb.filesystem.ModifiedMemoryFileSystem();
+			if (modified_memory_fs.ptr() == nullptr) {
+				throw InvalidInputException(
+				    "This operation could not be completed because required module 'fsspec' is not installed");
+			}
+			auto built = make_uniq<ModifiedMemoryFileSystem>(modified_memory_fs());
+			auto wrapped = WrapFilesystem(*built);
+			if (!store->filesystem) {
+				D_ASSERT(!FileSystemIsRegistered(PathLike::OBJECT_STORE_PROTOCOL));
+				VirtualFileSystem::Get(*con.GetDatabase().instance).RegisterSubSystem(std::move(wrapped));
+				store->filesystem = std::move(built);
+			}
+		}
+		object_store = std::move(store);
+	}
+	return *object_store->filesystem;
 }
 
 bool DuckDBPyConnection::IsInteractive() {
@@ -1784,6 +1906,7 @@ void DuckDBPyConnection::Cleanup() {
 	GetModuleState().default_connection.Release();
 	GetModuleState().import_cache.reset();
 	GetModuleState().consumed_arrow_readers.reset();
+	GetModuleState().numpy_scalar_types.reset();
 	GetModuleState().arrow_sources_adapt.reset();
 	GetModuleState().arrow_sources_nodes.reset();
 }
