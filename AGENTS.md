@@ -334,7 +334,7 @@ engine's frames (tests skip those cases on 3.12).
 │   ├── filesystem.py          # fsspec integration
 │   ├── func/, sqltypes/, value/
 │   ├── polars_io.py, udf.py
-│   └── query_graph/           # (old, unmaintained)
+│   └── query_graph/           # renders a JSON profile as an HTML page
 ├── adbc_driver_duckdb/        # ADBC driver package
 ├── _duckdb-stubs/             # type stubs (*.pyi)
 ├── src/                       # C++ extension source (nanobind), one object library per subdirectory
