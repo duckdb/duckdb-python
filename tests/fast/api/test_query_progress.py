@@ -122,13 +122,13 @@ print("after reset", con.execute("SELECT current_setting('enable_progress_bar')"
 
 def test_an_interactive_session_enables_the_progress_bar(tmp_path):
     # The client treats a __main__ without __file__ as an interactive session, so a child run from -c is one and a
-    # child run from a script is not. The value is the session's own: a cursor, which gets no default, reads the
-    # engine's default, and a RESET returns to it.
+    # child run from a script is not. The value is the session's own: a cursor gets the default as its connection
+    # does, and a RESET returns to the engine's default.
     interactive = subprocess.run(
         [sys.executable, "-c", _READ_AND_SET], capture_output=True, text=True, timeout=60, check=False
     )
     assert interactive.returncode == 0, interactive.stderr
-    assert _reported(interactive.stdout) == ["enabled True", "cursor False", "after set False", "after reset False"]
+    assert _reported(interactive.stdout) == ["enabled True", "cursor True", "after set False", "after reset False"]
 
     script = tmp_path / "script.py"
     script.write_text(_READ_AND_SET)

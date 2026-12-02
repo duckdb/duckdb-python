@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "duckdb_python/nb/casters.hpp"
+#include "duckdb_python/registered_py_object.hpp"
 #include "duckdb/common/progress_bar/progress_bar_display.hpp"
 #include "duckdb/common/helper.hpp"
 
@@ -30,7 +30,8 @@ private:
 	void Initialize();
 
 private:
-	nb::object progress_bar;
+	//! The engine destroys the display at the end of a statement, on a thread that may not hold the GIL
+	unique_ptr<PyObjectHolder> progress_bar;
 };
 
 } // namespace duckdb
