@@ -1459,13 +1459,10 @@ void DuckDBPyConnection::Cursors::ClearCursors() {
 	cursors.clear();
 }
 
-static void SetDefaultConfigArguments(ClientContext &context);
-
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Cursor() {
 	auto res = std::make_shared<DuckDBPyConnection>();
 	res->con.SetDatabase(con);
 	res->con.SetConnection(make_uniq<Connection>(res->con.GetDatabase()));
-	SetDefaultConfigArguments(*res->con.GetConnection().context);
 	cursors.AddCursor(res);
 	return res;
 }

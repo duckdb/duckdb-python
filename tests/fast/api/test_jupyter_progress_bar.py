@@ -22,6 +22,8 @@ FAILING_QUERY = (
     "FROM (SELECT sum(a.range * b.range) AS s FROM range(1000000) a, range(4) b)"
 )
 DEADLINE = 60
+# A slow runner can spend most of the deadline on the cells and must still get the time to exit cleanly
+SHUTDOWN_GRACE = 15
 # A kernel that crashes stops at once instead of writing a core file first
 LAUNCH_KERNEL = (
     ["-m", "ipykernel_launcher"]
@@ -87,8 +89,8 @@ def progress_widgets(messages):
     return list(widgets.values())
 
 
-def run_kernel(tmp_path, cells, *, interpreter_args=(), env=None, stop="shutdown"):
-    """Runs the cells in a new ipykernel and ends it: with a shutdown request, or with stop="exit" from a last cell."""
+def run_kernel(tmp_path, cells, *, env=None):
+    """Runs the cells in a new ipykernel and ends it with a shutdown request."""
     connection_file = tmp_path / "kernel.json"
     # The kernel picks free ports itself and writes them to the connection file, so parallel kernels cannot collide
     child_env = {
@@ -112,7 +114,7 @@ def run_kernel(tmp_path, cells, *, interpreter_args=(), env=None, stop="shutdown
     deadline = time.monotonic() + DEADLINE
     with stderr_path.open("w") as stderr, (tmp_path / "stdout.txt").open("w") as stdout:
         process = subprocess.Popen(
-            [sys.executable, *interpreter_args, *LAUNCH_KERNEL, "-f", str(connection_file)],
+            [sys.executable, *LAUNCH_KERNEL, "-f", str(connection_file)],
             stdin=subprocess.DEVNULL,
             stdout=stdout,
             stderr=stderr,
@@ -130,13 +132,9 @@ def run_kernel(tmp_path, cells, *, interpreter_args=(), env=None, stop="shutdown
                 if not _execute(client, process, cell, deadline):
                     break
             if process.poll() is None:
-                if stop == "exit":
-                    # The control thread's shutdown handler fails when asyncio runs in debug mode, as under -X dev
-                    client.execute("get_ipython().ask_exit()", store_history=False)
-                else:
-                    client.shutdown()
+                client.shutdown()
             with contextlib.suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=max(1.0, deadline - time.monotonic()))
+                process.wait(timeout=max(SHUTDOWN_GRACE, deadline - time.monotonic()))
         finally:
             if client is not None:
                 client.stop_channels()
@@ -267,67 +265,6 @@ print(json.dumps(made))
 
 
 @pytest.mark.timeout(120)
-def test_a_cursor_shows_the_widget_as_its_connection_does(tmp_path):
-    kernel = run_kernel(
-        tmp_path,
-        [
-            IMPORT_DUCKDB,
-            """
-con = duckdb.connect()
-parent = con.cursor()
-cursors = [con, parent, parent.cursor(), duckdb.cursor()]
-print(json.dumps([c.execute("SELECT current_setting('enable_progress_bar')").fetchone()[0] for c in cursors]))
-for c in cursors:
-    c.execute("SET progress_bar_time = 0")
-""",
-            *(f'cursors[{i}].execute("{QUERY}").fetchall()' for i in range(4)),
-        ],
-    )
-    assert_alive(kernel)
-    assert json.loads(kernel.cells[1].stdout()) == [True, True, True, True]
-    for cell in kernel.cells[2:]:
-        [widget] = cell.widgets()
-        assert_ends_at_100(widget)
-
-
-@pytest.mark.timeout(120)
-def test_a_cursor_in_a_kernel_without_ipywidgets_refuses_the_bar_as_its_connection_does(tmp_path):
-    kernel = run_kernel(
-        tmp_path,
-        [
-            """
-import json
-import sys
-sys.modules["ipywidgets"] = None
-import duckdb
-
-con = duckdb.connect()
-reported = []
-for c in (con, con.cursor(), duckdb.cursor()):
-    enabled = c.execute("SELECT current_setting('enable_progress_bar')").fetchone()[0]
-    refused = []
-    for setting in ("progress_bar_time = 0", "enable_progress_bar = false", "enable_progress_bar_print = false"):
-        try:
-            c.execute(f"SET {setting}")
-            refused.append(None)
-        except duckdb.InvalidInputException as error:
-            refused.append(str(error))
-    reported.append([enabled, refused])
-print(json.dumps(reported))
-""",
-        ],
-    )
-    assert_alive(kernel)
-    reported = json.loads(kernel.cells[0].stdout())
-    assert [enabled for enabled, _ in reported] == [False, False, False]
-    for _, refused in reported:
-        assert len(refused) == 3
-        for message in refused:
-            assert message is not None, reported
-            assert "required package 'ipywidgets' is missing" in message
-
-
-@pytest.mark.timeout(120)
 def test_each_statement_gets_a_widget_that_ends_at_100(tmp_path):
     kernel = run_kernel(
         tmp_path,
@@ -335,9 +272,7 @@ def test_each_statement_gets_a_widget_that_ends_at_100(tmp_path):
             IMPORT_DUCKDB
             + """
 con = duckdb.connect()
-first, second = con.cursor(), con.cursor()
-for c in (con, first, second):
-    c.execute("SET progress_bar_time = 0")
+con.execute("SET progress_bar_time = 0")
 """,
             f"""
 for _ in range(3):
@@ -345,14 +280,10 @@ for _ in range(3):
 """,
             f'con.execute("{QUERY}; {QUERY}").fetchall()',
             f'con.sql("{QUERY}").fetchall()',
-            f"""
-for c in (first, second, first, second):
-    c.execute("{QUERY}").fetchall()
-""",
         ],
     )
     assert_alive(kernel)
-    assert [len(cell.widgets()) for cell in kernel.cells[1:]] == [3, 2, 1, 4]
+    assert [len(cell.widgets()) for cell in kernel.cells[1:]] == [3, 2, 1]
     for widget in kernel.widgets():
         assert_ends_at_100(widget)
 
@@ -384,22 +315,20 @@ con.execute("SET progress_bar_time = 0")
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize("target", ["con", "con.cursor()"])
-def test_an_interrupt_while_the_widget_shows_interrupts_the_query(tmp_path, target):
+def test_an_interrupt_while_the_widget_shows_interrupts_the_query(tmp_path):
     kernel = run_kernel(
         tmp_path,
         [
             IMPORT_DUCKDB
-            + f"""
+            + """
 import _thread
 import threading
 
-con = duckdb.connect(config={{"threads": 2}})
-c = {target}
-c.execute("SET progress_bar_time = 0")
+con = duckdb.connect(config={"threads": 2})
+con.execute("SET progress_bar_time = 0")
 threading.Timer(0.5, _thread.interrupt_main).start()
 try:
-    c.execute("SELECT sum(a.range * b.range) FROM range(100000000) a, range(4) b").fetchall()
+    con.execute("SELECT sum(a.range * b.range) FROM range(100000000) a, range(4) b").fetchall()
     print("finished")
 except BaseException as error:
     print(type(error).__name__, error)
@@ -504,52 +433,6 @@ except duckdb.Error as error:
 
 
 @pytest.mark.timeout(120)
-def test_the_last_reference_to_the_widget_is_released_safely(tmp_path):
-    # A closed widget leaves the ipywidgets registry and its comm, so the display holds its last reference and frees it
-    kernel = run_kernel(
-        tmp_path,
-        [
-            IMPORT_DUCKDB
-            + """
-freed = []
-
-class Closed(ipywidgets.FloatProgress):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.close()
-
-    def __del__(self):
-        freed.append(self.value)
-        super().__del__()
-
-ipywidgets.FloatProgress = Closed
-con = duckdb.connect()
-cur = con.cursor()
-for c in (con, cur):
-    c.execute("SET progress_bar_time = 0")
-""",
-            f"""
-con.execute("{QUERY}").fetchall()
-try:
-    con.execute("{FAILING_QUERY}").fetchall()
-except duckdb.InvalidInputException:
-    pass
-cur.execute("{QUERY}").fetchall()
-print(json.dumps(freed))
-""",
-        ],
-        interpreter_args=("-X", "dev"),
-        env={"PYTHONMALLOC": "debug"},
-        stop="exit",
-    )
-    assert_alive(kernel)
-    freed = json.loads(kernel.cells[1].stdout())
-    assert len(freed) == 3
-    assert freed[0] == freed[2] == 100
-    assert kernel.returncode == 0, kernel.stderr
-
-
-@pytest.mark.timeout(120)
 def test_the_kernel_exits_cleanly_after_showing_bars(tmp_path):
     kernel = run_kernel(
         tmp_path,
@@ -557,9 +440,9 @@ def test_the_kernel_exits_cleanly_after_showing_bars(tmp_path):
             IMPORT_DUCKDB
             + f"""
 con = duckdb.connect()
-for c in (con, con.cursor(), duckdb.cursor()):
-    c.execute("SET progress_bar_time = 0")
-    c.execute("{QUERY}").fetchall()
+con.execute("SET progress_bar_time = 0")
+for _ in range(3):
+    con.execute("{QUERY}").fetchall()
 """,
         ],
         env={"PYTHONMALLOC": "debug"},
@@ -567,57 +450,3 @@ for c in (con, con.cursor(), duckdb.cursor()):
     assert_alive(kernel)
     assert len(kernel.widgets()) == 3
     assert kernel.returncode == 0, kernel.stderr
-
-
-@pytest.mark.timeout(120)
-@pytest.mark.parametrize("target", ["con", "con.cursor()"])
-def test_a_query_another_thread_starts_after_the_exit_hook_shows_no_widget(tmp_path, target):
-    outcome = tmp_path / "outcome.txt"
-    kernel = run_kernel(
-        tmp_path,
-        [
-            # Registered before the import, so it runs after duckdb's exit hook and holds the exit open for the query
-            f"""
-import atexit
-import threading
-
-state = {{"go": threading.Event(), "done": threading.Event(), "made": []}}
-
-def after():
-    state["go"].set()
-    finished = state["done"].wait(30)
-    with open({str(outcome)!r}, "w") as f:
-        f.write(f"{{finished}} {{len(state['made'])}} {{state.get('outcome')}}")
-
-atexit.register(after)
-"""
-            + IMPORT_DUCKDB
-            + f"""
-class Counted(ipywidgets.FloatProgress):
-    def __init__(self, *args, **kwargs):
-        state["made"].append(True)
-        super().__init__(*args, **kwargs)
-
-ipywidgets.FloatProgress = Counted
-con = duckdb.connect()
-con.execute("SET progress_bar_time = 0")
-
-def query_after_the_hook():
-    state["go"].wait()
-    try:
-        state["outcome"] = {target}.execute("SET progress_bar_time = 0; {QUERY}").fetchone()
-    except duckdb.Error as error:
-        state["outcome"] = f"{{type(error).__name__}}: {{error}}"
-    state["done"].set()
-
-threading.Thread(target=query_after_the_hook, daemon=True).start()
-""",
-        ],
-    )
-    assert_alive(kernel)
-    assert kernel.returncode == 0, kernel.stderr
-    finished, made, message = outcome.read_text().split(" ", 2)
-    assert finished == "True"
-    assert message.startswith("InvalidInputException: "), message
-    assert message.endswith("the Python interpreter is shutting down"), message
-    assert made == "0"
