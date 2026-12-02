@@ -302,23 +302,29 @@ sys.modules["ipywidgets"] = None
 import duckdb
 
 con = duckdb.connect()
-refused = []
+reported = []
 for c in (con, con.cursor(), duckdb.cursor()):
     enabled = c.execute("SELECT current_setting('enable_progress_bar')").fetchone()[0]
-    try:
-        c.execute("SET progress_bar_time = 0")
-        refused.append([enabled, None])
-    except duckdb.InvalidInputException as error:
-        refused.append([enabled, str(error)])
-print(json.dumps(refused))
+    refused = []
+    for setting in ("progress_bar_time = 0", "enable_progress_bar = false", "enable_progress_bar_print = false"):
+        try:
+            c.execute(f"SET {setting}")
+            refused.append(None)
+        except duckdb.InvalidInputException as error:
+            refused.append(str(error))
+    reported.append([enabled, refused])
+print(json.dumps(reported))
 """,
         ],
     )
     assert_alive(kernel)
     reported = json.loads(kernel.cells[0].stdout())
     assert [enabled for enabled, _ in reported] == [False, False, False]
-    for _, message in reported:
-        assert "required package 'ipywidgets' is missing" in message
+    for _, refused in reported:
+        assert len(refused) == 3
+        for message in refused:
+            assert message is not None, reported
+            assert "required package 'ipywidgets' is missing" in message
 
 
 @pytest.mark.timeout(120)
@@ -375,6 +381,67 @@ con.execute("SET progress_bar_time = 0")
     assert not after.errors()
     [widget] = after.widgets()
     assert_ends_at_100(widget)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("target", ["con", "con.cursor()"])
+def test_an_interrupt_while_the_widget_shows_interrupts_the_query(tmp_path, target):
+    kernel = run_kernel(
+        tmp_path,
+        [
+            IMPORT_DUCKDB
+            + f"""
+import _thread
+import threading
+
+con = duckdb.connect(config={{"threads": 2}})
+c = {target}
+c.execute("SET progress_bar_time = 0")
+threading.Timer(0.5, _thread.interrupt_main).start()
+try:
+    c.execute("SELECT sum(a.range * b.range) FROM range(100000000) a, range(4) b").fetchall()
+    print("finished")
+except BaseException as error:
+    print(type(error).__name__, error)
+""",
+        ],
+    )
+    assert_alive(kernel)
+    assert kernel.cells[0].stdout() == "RuntimeError Query interrupted\n"
+    [widget] = kernel.widgets()
+    assert widget["values"]
+
+
+@pytest.mark.timeout(120)
+def test_an_interrupt_raised_inside_the_widget_interrupts_the_query(tmp_path):
+    # The signal arrives inside the widget's first update, whatever the timing, so the client's own check sees it next
+    kernel = run_kernel(
+        tmp_path,
+        [
+            IMPORT_DUCKDB
+            + """
+import signal
+
+class Interrupting(ipywidgets.FloatProgress):
+    def __setattr__(self, name, value):
+        if name == "value" and not getattr(self, "interrupted", False):
+            object.__setattr__(self, "interrupted", True)
+            signal.raise_signal(signal.SIGINT)
+        super().__setattr__(name, value)
+
+ipywidgets.FloatProgress = Interrupting
+con = duckdb.connect()
+con.execute("SET progress_bar_time = 0")
+try:
+    con.execute("SELECT sum(a.range * b.range) FROM range(100000000) a, range(4) b").fetchall()
+    print("finished")
+except BaseException as error:
+    print(type(error).__name__, error)
+""",
+        ],
+    )
+    assert_alive(kernel)
+    assert kernel.cells[0].stdout() == "RuntimeError Query interrupted\n"
 
 
 @pytest.mark.timeout(120)
@@ -500,3 +567,57 @@ for c in (con, con.cursor(), duckdb.cursor()):
     assert_alive(kernel)
     assert len(kernel.widgets()) == 3
     assert kernel.returncode == 0, kernel.stderr
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("target", ["con", "con.cursor()"])
+def test_a_query_another_thread_starts_after_the_exit_hook_shows_no_widget(tmp_path, target):
+    outcome = tmp_path / "outcome.txt"
+    kernel = run_kernel(
+        tmp_path,
+        [
+            # Registered before the import, so it runs after duckdb's exit hook and holds the exit open for the query
+            f"""
+import atexit
+import threading
+
+state = {{"go": threading.Event(), "done": threading.Event(), "made": []}}
+
+def after():
+    state["go"].set()
+    finished = state["done"].wait(30)
+    with open({str(outcome)!r}, "w") as f:
+        f.write(f"{{finished}} {{len(state['made'])}} {{state.get('outcome')}}")
+
+atexit.register(after)
+"""
+            + IMPORT_DUCKDB
+            + f"""
+class Counted(ipywidgets.FloatProgress):
+    def __init__(self, *args, **kwargs):
+        state["made"].append(True)
+        super().__init__(*args, **kwargs)
+
+ipywidgets.FloatProgress = Counted
+con = duckdb.connect()
+con.execute("SET progress_bar_time = 0")
+
+def query_after_the_hook():
+    state["go"].wait()
+    try:
+        state["outcome"] = {target}.execute("SET progress_bar_time = 0; {QUERY}").fetchone()
+    except duckdb.Error as error:
+        state["outcome"] = f"{{type(error).__name__}}: {{error}}"
+    state["done"].set()
+
+threading.Thread(target=query_after_the_hook, daemon=True).start()
+""",
+        ],
+    )
+    assert_alive(kernel)
+    assert kernel.returncode == 0, kernel.stderr
+    finished, made, message = outcome.read_text().split(" ", 2)
+    assert finished == "True"
+    assert message.startswith("InvalidInputException: "), message
+    assert message.endswith("the Python interpreter is shutting down"), message
+    assert made == "0"

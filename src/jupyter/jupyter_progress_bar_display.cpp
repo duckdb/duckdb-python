@@ -41,6 +41,11 @@ void JupyterProgressBarDisplay::Update(double progress) {
 		}
 		progress_bar->obj.attr("value") = nb::cast(progress);
 	} catch (nb::python_error &error) {
+		if (error.matches(PyExc_KeyboardInterrupt)) {
+			// Raising here consumed the signal; set it again so the query's own interrupt check stops the query
+			PyErr_SetInterrupt();
+			return;
+		}
 		throw AsDuckDBError(error);
 	}
 }
