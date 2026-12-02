@@ -1400,7 +1400,7 @@ class TestShowInTheSessionTimeZone:
     def test_nanosecond_timestamps(self, spark, capsys, kathmandu):
         if USE_ACTUAL_SPARK:
             pytest.skip("Spark has no TIMESTAMPTZ_NS")
-        df = spark.sql("SELECT TIMESTAMPTZ '2024-01-01 12:00:00.123456789+00'::TIMESTAMPTZ_NS AS t")
+        df = spark.sql("SELECT TIMESTAMPTZ_NS '2024-01-01 12:00:00.123456789+00' AS t")
         df.show(truncate=False)
         assert capsys.readouterr().out == printed(
             (

@@ -1,6 +1,5 @@
 #include "duckdb_python/pyfilesystem.hpp"
 
-#include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/context.hpp"
 #include "duckdb_python/exceptions.hpp"
@@ -18,11 +17,7 @@ static auto CallPython(FUN &&fun) -> decltype(fun()) {
 	}
 }
 
-static optional_ptr<ClientContext> ClientOf(optional_ptr<FileOpener> opener) {
-	return Context::TryGetClientContext(FileOpener::TryGetContext(opener));
-}
-
-PythonFileHandle::PythonFileHandle(FileSystem &file_system, const string &path, const nb::object &handle,
+PythonFileHandle::PythonFileHandle(BaseFileSystem &file_system, const string &path, const nb::object &handle,
                                    FileOpenFlags flags, bool opened_during_exit)
     : FileHandle(file_system, path, flags), handle(handle), opened_during_exit(opened_during_exit) {
 }
@@ -88,16 +83,15 @@ string PythonFilesystem::DecodeFlags(FileOpenFlags flags) {
 	return flags_s;
 }
 
-unique_ptr<FileHandle> PythonFilesystem::OpenFile(const string &path, FileOpenFlags flags,
-                                                  optional_ptr<FileOpener> opener) {
-	PyUtil::QueryGil gil(ClientOf(opener));
+unique_ptr<FileHandle> PythonFilesystem::OpenFile(Context &context, const string &path, FileOpenFlags flags) {
+	PyUtil::QueryGil gil(context.TryGetClientContext());
 	return CallPython([&]() -> unique_ptr<FileHandle> {
 		if (flags.Compression() != FileCompressionType::UNCOMPRESSED) {
 			throw IOException("Compression not supported");
 		}
 		// maybe this can be implemented in a better way?
 		if (flags.ReturnNullIfNotExists()) {
-			if (!FileExists(path, opener)) {
+			if (!FileExists(context, path)) {
 				return nullptr;
 			}
 		}
@@ -165,11 +159,11 @@ void PythonFilesystem::Read(duckdb::FileHandle &handle, void *buffer, int64_t nr
 		memcpy(buffer, data.c_str(), static_cast<size_t>(nr_bytes));
 	});
 }
-bool PythonFilesystem::FileExists(const string &filename, optional_ptr<FileOpener> opener) {
-	return Exists(filename, "isfile", opener);
+bool PythonFilesystem::FileExists(Context &context, const string &filename) {
+	return Exists(context, filename, "isfile");
 }
-bool PythonFilesystem::Exists(const string &filename, const char *func_name, optional_ptr<FileOpener> opener) const {
-	PyUtil::QueryGil gil(ClientOf(opener));
+bool PythonFilesystem::Exists(Context &context, const string &filename, const char *func_name) const {
+	PyUtil::QueryGil gil(context.TryGetClientContext());
 	return CallPython([&]() -> bool { return nb::cast<bool>(filesystem.attr(func_name)(filename)); });
 }
 // fsspec writes a Windows path as file://C:/..., with the drive where a URI's host goes, and the engine reads only the
@@ -182,8 +176,8 @@ static string WithDriveLetterAsPath(string uri) {
 	return uri;
 }
 
-vector<OpenFileInfo> PythonFilesystem::Glob(const string &path, FileOpener *opener) {
-	PyUtil::QueryGil gil(ClientOf(opener));
+vector<OpenFileInfo> PythonFilesystem::Glob(Context &context, const string &path) {
+	PyUtil::QueryGil gil(context.TryGetClientContext());
 	return CallPython([&]() -> vector<OpenFileInfo> {
 		if (path.empty()) {
 			return {path};
@@ -223,17 +217,17 @@ bool PythonFilesystem::CanHandleFile(const string &fpath) {
 	}
 	return false;
 }
-void PythonFilesystem::MoveFile(const string &source, const string &dest, optional_ptr<FileOpener> opener) {
+void PythonFilesystem::MoveFile(Context &context, const string &source, const string &dest) {
 	DUCKDB_PY_ASSERT_GIL_RELEASED();
-	PyUtil::QueryGil gil(ClientOf(opener));
+	PyUtil::QueryGil gil(context.TryGetClientContext());
 	CallPython([&]() -> void {
 		auto move = filesystem.attr("mv");
 		move(nb::str(source.c_str(), source.size()), nb::str(dest.c_str(), dest.size()));
 	});
 }
-void PythonFilesystem::RemoveFile(const string &filename, optional_ptr<FileOpener> opener) {
+void PythonFilesystem::RemoveFile(Context &context, const string &filename) {
 	DUCKDB_PY_ASSERT_GIL_RELEASED();
-	PyUtil::QueryGil gil(ClientOf(opener));
+	PyUtil::QueryGil gil(context.TryGetClientContext());
 	CallPython([&]() -> void {
 		auto remove = filesystem.attr("rm");
 		remove(nb::str(filename.c_str(), filename.size()));
@@ -276,23 +270,23 @@ void PythonFilesystem::FileSync(FileHandle &handle) {
 	PyUtil::QueryGil gil(nullptr, PythonFileHandle::OpenedDuringExit(handle));
 	CallPython([&]() -> void { PythonFileHandle::GetHandle(handle).attr("flush")(); });
 }
-bool PythonFilesystem::DirectoryExists(const string &directory, optional_ptr<FileOpener> opener) {
-	return Exists(directory, "isdir", opener);
+bool PythonFilesystem::DirectoryExists(Context &context, const string &directory) {
+	return Exists(context, directory, "isdir");
 }
-void PythonFilesystem::RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener) {
+void PythonFilesystem::RemoveDirectory(Context &context, const string &directory) {
 	DUCKDB_PY_ASSERT_GIL_RELEASED();
-	PyUtil::QueryGil gil(ClientOf(opener));
+	PyUtil::QueryGil gil(context.TryGetClientContext());
 	CallPython([&]() -> void { filesystem.attr("rm")(directory, nb::arg("recursive") = true); });
 }
-void PythonFilesystem::CreateDirectory(const string &directory, optional_ptr<FileOpener> opener) {
+void PythonFilesystem::CreateDirectory(Context &context, const string &directory) {
 	DUCKDB_PY_ASSERT_GIL_RELEASED();
-	PyUtil::QueryGil gil(ClientOf(opener));
+	PyUtil::QueryGil gil(context.TryGetClientContext());
 	CallPython([&]() -> void { filesystem.attr("mkdir")(nb::str(directory.c_str(), directory.size())); });
 }
-bool PythonFilesystem::ListFiles(const string &directory, const std::function<void(const string &, bool)> &callback,
-                                 FileOpener *opener) {
+bool PythonFilesystem::ListFiles(Context &context, const string &directory,
+                                 const std::function<void(const string &, bool)> &callback) {
 	DUCKDB_PY_ASSERT_GIL_RELEASED();
-	PyUtil::QueryGil gil(ClientOf(opener));
+	PyUtil::QueryGil gil(context.TryGetClientContext());
 	return CallPython([&]() -> bool {
 		bool nonempty = false;
 
@@ -318,7 +312,7 @@ void PythonFilesystem::Truncate(FileHandle &handle, int64_t new_size) {
 	PyUtil::QueryGil gil(nullptr, PythonFileHandle::OpenedDuringExit(handle));
 	CallPython([&]() -> void { filesystem.attr("touch")(handle.path, nb::arg("truncate") = true); });
 }
-bool PythonFilesystem::IsPipe(const string &filename, optional_ptr<FileOpener> opener) {
+bool PythonFilesystem::IsPipe(Context &context, const string &filename) {
 	return false;
 }
 idx_t PythonFilesystem::SeekPosition(FileHandle &handle) {
