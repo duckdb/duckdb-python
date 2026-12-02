@@ -364,7 +364,9 @@ class TestTypedValues:
         texts = ["2024-01-02 03:04:05", "2024-01-02T03:04:05", "2024-1-2 3:4:5", " 2024-01-02 03:04:05 "]
         texts += ["2024-01-02", "2024-01-02 03:04:05.123456789"]
         expected = [datetime.datetime(2024, 1, 2, 3, 4, 5)] * 4
-        expected += [datetime.datetime(2024, 1, 2), datetime.datetime(2024, 1, 2, 3, 4, 5, 123456)]
+        # Spark drops the digits past the microsecond; DuckDB rounds them.
+        micros = 123456 if USE_ACTUAL_SPARK else 123457
+        expected += [datetime.datetime(2024, 1, 2), datetime.datetime(2024, 1, 2, 3, 4, 5, micros)]
         assert _typed(spark, tmp_path, "timestamp", texts) == expected
         # Spark reads a year and month, and a date and an hour.
         values = _typed(spark, tmp_path, "timestamp", ["2024-01", "2024-01-02 03"])

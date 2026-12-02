@@ -1,6 +1,6 @@
 #pragma once
 
-#include "duckdb/common/file_system.hpp"
+#include "duckdb/common/base_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb_python/nb/casters.hpp"
 #include "duckdb/common/vector.hpp"
@@ -49,7 +49,7 @@ public:
 class PythonFileHandle : public FileHandle {
 public:
 	//! opened_during_exit is the opening QueryGil's AdmittedDuringExit, which later calls on the handle carry
-	PythonFileHandle(FileSystem &file_system, const string &path, const nb::object &handle, FileOpenFlags flags,
+	PythonFileHandle(BaseFileSystem &file_system, const string &path, const nb::object &handle, FileOpenFlags flags,
 	                 bool opened_during_exit);
 	~PythonFileHandle() override;
 	void Close() override;
@@ -62,12 +62,12 @@ private:
 	bool opened_during_exit;
 };
 
-class PythonFilesystem : public FileSystem {
+class PythonFilesystem : public BaseFileSystem {
 private:
 	const vector<string> protocols;
 	AbstractFileSystem filesystem;
 	std::string DecodeFlags(FileOpenFlags flags);
-	bool Exists(const string &filename, const char *func_name, optional_ptr<FileOpener> opener) const;
+	bool Exists(Context &context, const string &filename, const char *func_name) const;
 
 public:
 	explicit PythonFilesystem(vector<string> protocols, AbstractFileSystem filesystem)
@@ -81,7 +81,7 @@ protected:
 	}
 
 public:
-	unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags, optional_ptr<FileOpener> opener) override;
+	unique_ptr<FileHandle> OpenFile(Context &context, const string &path, FileOpenFlags flags) override;
 	void Seek(duckdb::FileHandle &handle, uint64_t location) override;
 	FileType GetFileType(FileHandle &handle) override {
 		return FileType::FILE_TYPE_REGULAR;
@@ -92,8 +92,8 @@ public:
 	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 	int64_t Write(FileHandle &handle, void *buffer, int64_t nr_bytes) override;
 
-	bool FileExists(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
-	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener) override;
+	bool FileExists(Context &context, const string &filename) override;
+	vector<OpenFileInfo> Glob(Context &context, const string &path) override;
 	bool CanHandleFile(const string &fpath) override;
 	bool CanSeek() override {
 		return true;
@@ -108,17 +108,17 @@ public:
 	}
 	string PathSeparator(const string &path) override;
 	int64_t GetFileSize(FileHandle &handle) override;
-	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
-	void MoveFile(const string &source, const string &dest, optional_ptr<FileOpener> opener = nullptr) override;
+	void RemoveFile(Context &context, const string &filename) override;
+	void MoveFile(Context &context, const string &source, const string &dest) override;
 	timestamp_t GetLastModifiedTime(FileHandle &handle) override;
 	void FileSync(FileHandle &handle) override;
-	bool DirectoryExists(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
-	void CreateDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
-	void RemoveDirectory(const string &directory, optional_ptr<FileOpener> opener = nullptr) override;
-	bool ListFiles(const string &directory, const std::function<void(const string &, bool)> &callback,
-	               FileOpener *opener = nullptr) override;
+	bool DirectoryExists(Context &context, const string &directory) override;
+	void CreateDirectory(Context &context, const string &directory) override;
+	void RemoveDirectory(Context &context, const string &directory) override;
+	bool ListFiles(Context &context, const string &directory,
+	               const std::function<void(const string &, bool)> &callback) override;
 	void Truncate(FileHandle &handle, int64_t new_size) override;
-	bool IsPipe(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
+	bool IsPipe(Context &context, const string &filename) override;
 	idx_t SeekPosition(FileHandle &handle) override;
 };
 
