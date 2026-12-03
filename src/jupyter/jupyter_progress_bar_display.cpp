@@ -15,7 +15,7 @@ void JupyterProgressBarDisplay::Initialize() {
 	// Initialize the progress bar
 	nb::dict style;
 	style["bar_color"] = "black";
-	progress_bar = float_progress_attr((nb::arg("min") = 0, nb::arg("max") = 100, nb::arg("style") = style));
+	progress_bar = float_progress_attr(nb::arg("min") = 0, nb::arg("max") = 100, nb::arg("style") = style);
 
 	progress_bar.attr("layout").attr("width") = "auto";
 
@@ -31,11 +31,19 @@ JupyterProgressBarDisplay::JupyterProgressBarDisplay() : ProgressBarDisplay() {
 
 void JupyterProgressBarDisplay::Update(double progress) {
 	nb::gil_scoped_acquire gil;
-	if (progress_bar.ptr() == nullptr) {
-		// First print, we first need to initialize the display
-		Initialize();
+	try {
+		if (progress_bar.ptr() == nullptr) {
+			// First print, we first need to initialize the display
+			Initialize();
+		}
+		progress_bar.attr("value") = nb::cast(progress);
+	} catch (nb::python_error &error) {
+		if (!error.matches(PyExc_KeyboardInterrupt)) {
+			throw;
+		}
+		// Raising here consumed the signal; set it again so the query's own interrupt check stops the query
+		PyErr_SetInterrupt();
 	}
-	progress_bar.attr("value") = nb::cast(progress);
 }
 
 void JupyterProgressBarDisplay::Finish() {
