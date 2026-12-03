@@ -76,7 +76,11 @@ class Kernel:
 
 
 def progress_widgets(messages):
-    """The FloatProgress widgets the messages open, in order, each with its opening state and its value updates."""
+    """The FloatProgress widgets the messages open, in order, each with its opening state and its value updates.
+
+    The first value a statement's display sets is 0.0, the widget's initial value, which sends no update; how many
+    updates follow before a statement ends early depends on the machine's timing.
+    """
     widgets = {}
     for message in messages:
         content = message["content"]
@@ -233,10 +237,11 @@ class Recorded(ipywidgets.FloatProgress):
         super().__init__(*args, **kwargs)
 
 ipywidgets.FloatProgress = Recorded
-""",
-            f"""
 con = duckdb.connect()
 con.execute("SET progress_bar_time = 0")
+""",
+            f"""
+made.clear()
 con.execute("{QUERY}").fetchall()
 print(json.dumps(made))
 """,
@@ -307,8 +312,7 @@ con.execute("SET progress_bar_time = 0")
     [error] = failed.errors()
     assert error["ename"] == "InvalidInputException"
     assert "stopped midway" in error["evalue"]
-    [shown] = failed.widgets()
-    assert shown["values"]
+    assert len(failed.widgets()) == 1
     assert not after.errors()
     [widget] = after.widgets()
     assert_ends_at_100(widget)
@@ -326,6 +330,8 @@ import threading
 
 con = duckdb.connect(config={"threads": 2})
 con.execute("SET progress_bar_time = 0")
+""",
+            """
 threading.Timer(0.5, _thread.interrupt_main).start()
 try:
     con.execute("SELECT sum(a.range * b.range) FROM range(100000000) a, range(4) b").fetchall()
@@ -336,9 +342,8 @@ except BaseException as error:
         ],
     )
     assert_alive(kernel)
-    assert kernel.cells[0].stdout() == "RuntimeError Query interrupted\n"
-    [widget] = kernel.widgets()
-    assert widget["values"]
+    assert kernel.cells[1].stdout() == "RuntimeError Query interrupted\n"
+    assert len(kernel.cells[1].widgets()) == 1
 
 
 @pytest.mark.timeout(120)
@@ -351,16 +356,19 @@ def test_an_interrupt_raised_inside_the_widget_interrupts_the_query(tmp_path):
             + """
 import signal
 
+armed = []
+
 class Interrupting(ipywidgets.FloatProgress):
     def __setattr__(self, name, value):
-        if name == "value" and not getattr(self, "interrupted", False):
-            object.__setattr__(self, "interrupted", True)
+        if name == "value" and armed:
+            armed.clear()
             signal.raise_signal(signal.SIGINT)
         super().__setattr__(name, value)
 
 ipywidgets.FloatProgress = Interrupting
 con = duckdb.connect()
 con.execute("SET progress_bar_time = 0")
+armed.append(True)
 try:
     con.execute("SELECT sum(a.range * b.range) FROM range(100000000) a, range(4) b").fetchall()
     print("finished")
@@ -415,8 +423,8 @@ def test_a_widget_that_raises_fails_the_statement(tmp_path, widget, message):
             IMPORT_DUCKDB + widget + "ipywidgets.FloatProgress = Broken\n",
             f"""
 con = duckdb.connect()
-con.execute("SET progress_bar_time = 0")
 try:
+    con.execute("SET progress_bar_time = 0")
     con.execute("{QUERY}").fetchall()
 except duckdb.Error as error:
     print(type(error).__name__)
@@ -438,9 +446,11 @@ def test_the_kernel_exits_cleanly_after_showing_bars(tmp_path):
         tmp_path,
         [
             IMPORT_DUCKDB
-            + f"""
+            + """
 con = duckdb.connect()
 con.execute("SET progress_bar_time = 0")
+""",
+            f"""
 for _ in range(3):
     con.execute("{QUERY}").fetchall()
 """,
@@ -448,5 +458,5 @@ for _ in range(3):
         env={"PYTHONMALLOC": "debug"},
     )
     assert_alive(kernel)
-    assert len(kernel.widgets()) == 3
+    assert len(kernel.cells[1].widgets()) == 3
     assert kernel.returncode == 0, kernel.stderr
