@@ -175,6 +175,42 @@ def test_a_deferred_step_sees_a_table_altered_after_it_was_read(con):
     assert (top.columns, step.columns, top.fetchall()) == (["a", "b"], ["a", "b"], [(1, "x"), (1, "x")])
 
 
+def test_a_chain_read_after_a_table_changed_binds_once(con, binds):
+    con.execute("CREATE TABLE t AS SELECT 1 AS a")
+    top = con.table("t").filter(col("a") > lit(0)).order(col("a")).limit(5)
+    assert top.columns == ["a"]
+    con.execute("ALTER TABLE t ADD COLUMN b INTEGER")
+    binds.clear()
+    assert top.columns == ["a", "b"]
+    assert len(binds) == 1
+
+
+def test_a_step_below_a_whole_bind_binds_whole_again_after_a_table_changed(con, binds):
+    con.execute("CREATE TABLE t AS SELECT 1 AS a")
+    middle = con.table("t").filter(col("a") > lit(0)).order(col("a"))
+    top = middle.limit(5).offset(0)
+    assert (top.columns, middle.columns) == (["a"], ["a"])
+    con.execute("ALTER TABLE t ADD COLUMN b INTEGER")
+    binds.clear()
+    assert middle.columns == ["a", "b"]
+    assert len(binds) == 1
+
+
+def built_over_a_frame_variable(connection):
+    df = pd.DataFrame({"a": [1, 2, 3]})  # noqa: F841
+    return connection.sql("SELECT a, a * 10 AS b FROM df").filter(col("a") > lit(1))
+
+
+def test_a_scan_of_a_frame_variable_reads_what_it_captured_after_a_refresh_while_deferring():
+    connection = duckdb.connect()
+    top = built_over_a_frame_variable(connection)
+    connection.execute("SET python_enable_replacements = false")
+    connection.execute("SET python_defer_relation_binds = true")
+    connection.execute("CREATE TABLE df AS SELECT 'x' AS other")
+    assert top.columns == ["a", "b"]
+    assert top.fetchall() == [(2, 20), (3, 30)]
+
+
 def test_a_deferred_step_returns_a_query_result(base):
     assert base.filter(col("a") > lit(0)).set_alias("x")._return_type == "query_result"
 

@@ -1422,7 +1422,7 @@ def _render(
     last = ""
     for node in order:
         text = None
-        if isinstance(node._step, Sql) and node._params is not None:
+        if _holds_params(node):
             if literals:
                 # Written in, the values would name the columns they make; the names stay those of what runs.
                 written = _literal_text(node._step.text, node._step.markers, node._params)
@@ -1568,8 +1568,8 @@ def _ask_whole(node: DuckDBPyRelation) -> tuple[builtins.list[str], builtins.lis
     return signature.names, signature.types
 
 
-def _bind_deferred(top: DuckDBPyRelation) -> None:
-    """Bind a deferred node.
+def _bind_unknown(top: DuckDBPyRelation) -> tuple[builtins.list[str], builtins.list[DuckDBPyType]]:
+    """Bind a node of unknown schema, deferred or forgotten by a refresh, and return the schema.
 
     One bind of the whole statement answers for the node alone; the deferred nodes below bind their own step when read,
     so a printer or check reading every step of a chain from the top binds the whole statement once, not once per step.
@@ -1579,32 +1579,43 @@ def _bind_deferred(top: DuckDBPyRelation) -> None:
     below = _tree(top, unknown=True)
     if top._schema_or_unknown is Unknown.WHOLE and len(below) > 1:
         try:
-            top._schema_or_unknown = _ask_whole(top)
+            schema = _ask_whole(top)
         except _duckdb.Error:
             pass
         else:
+            top._schema_or_unknown = schema
             top._version = version
             for node in below[:-1]:
                 node._schema_or_unknown = Unknown.STEP
-            return
+            return schema
     for node in below:
         for inp in node._inputs:
             _refresh(inp)
-        node._schema_or_unknown = _ask(node)
+        schema = _ask(node)
+        node._schema_or_unknown = schema
         node._version = version
+    return schema
+
+
+def _holds_params(node: DuckDBPyRelation) -> bool:
+    """Whether the node is a query with parameter values."""
+    return isinstance(node._step, Sql) and node._params is not None
 
 
 def _refresh(top: DuckDBPyRelation) -> None:
     """Bind again every node whose schema predates a statement that may have changed what its names read.
 
-    A deferred node has no schema to bind again: its first read binds it, and the nodes it reads, as they are then.
+    Where the connection defers binds, a node of unknown schema stays as it is and any other node only forgets its
+    schema, but a query with parameter values binds again, as it is rendered with its columns while the connection may
+    be held.
     """
     version = _seam.catalog_version(top._con)
     if top._version == version or isinstance(top._schema_or_unknown, Unknown):
         return
+    forget = _seam.bool_setting(top._con, "python_defer_relation_binds")
     for node in _tree(top):
         if node._version != version and not isinstance(node._schema_or_unknown, Unknown):
-            node._schema_or_unknown = _ask(node)
+            node._schema_or_unknown = Unknown.WHOLE if forget and not _holds_params(node) else _ask(node)
             node._version = version
 
 
@@ -1668,9 +1679,8 @@ class DuckDBPyRelation:
 
     @property
     def _schema(self) -> tuple[builtins.list[str], builtins.list[DuckDBPyType]]:
-        if isinstance(self._schema_or_unknown, Unknown):
-            _bind_deferred(self)
-        return self._schema_or_unknown  # type: ignore[return-value]
+        schema = self._schema_or_unknown
+        return _bind_unknown(self) if isinstance(schema, Unknown) else schema
 
     @classmethod
     def _make(

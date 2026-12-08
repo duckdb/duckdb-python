@@ -666,6 +666,17 @@ def test_a_relation_bound_at_its_first_read_is_a_table_field(con):
     assert con.sql("SELECT count(*) FROM kept").fetchall() == [(2,)]
 
 
+def test_a_relation_over_a_query_with_values_read_after_a_table_changed_is_a_table_field(con):
+    con.execute("SET python_enable_replacements = false")
+    con.execute("SET python_defer_relation_binds = true")
+    step = con.sql("SELECT $1 AS a", params=[1]).filter("a > 0")
+    assert step.columns == ["a"]
+    con.execute("CREATE TABLE other (i INTEGER)")
+    assert step.columns == ["a"]
+    con.execute(t"CREATE TABLE kept AS FROM {step}")
+    assert con.sql("FROM kept").fetchall() == [(1,)]
+
+
 def test_table_field_with_values_and_in_a_nested_template(con):
     numbers = con.sql("SELECT * FROM range(5) t(a)")
     low = 2
