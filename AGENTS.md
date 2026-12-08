@@ -364,7 +364,7 @@ No `--depth=1`: the build backend needs version detection from git history.
 
 ### Target branch
 
-Every change, feature or bug fix, targets `main`: branch from `main` and open the pull request against `main`. A fix that the 2.0 release branch `v2.0-cyanoptera` needs too still targets `main`. A maintainer gives its pull request the label `backport-v2.0`, and fixes with that label are ported to the release branch together. The release branch is not merged into `main`. The one exception is a bug that exists only on the release branch, in code `main` no longer has: its pull request targets `v2.0-cyanoptera`.
+Every change, feature or bug fix, targets `main`: branch from `main` and open the pull request against `main`. A fix that the 2.0 release branch `v2.0-cyanoptera` needs too still targets `main`. A maintainer gives its pull request the label `backport-v2.0`, and fixes with that label are ported to the release branch together. The release branch is not merged into `main`. The one exception is a bug that exists only on an LTS release branch and not on `main`: its pull request targets that branch. The LTS branches are currently `v1.5-variegata` and `v2.0-cyanoptera`; see the [release calendar](https://duckdb.org/release_calendar#lts-releases).
 
 Do not set the label and do not open a second pull request against the release branch. If the bug is also in a released version, say so in the pull request description.
 
