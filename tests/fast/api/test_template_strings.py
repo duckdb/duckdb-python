@@ -658,6 +658,14 @@ def test_relations_chain(con):
     assert step.fetchall() == [(4,), (5,)]
 
 
+def test_a_relation_bound_at_its_first_read_is_a_table_field(con):
+    con.execute("SET python_enable_replacements = false")
+    con.execute("SET python_defer_relation_binds = true")
+    step = con.sql("SELECT * FROM range(5) t(a)").filter("a > 2")
+    con.execute(t"CREATE TABLE kept AS FROM {step}")
+    assert con.sql("SELECT count(*) FROM kept").fetchall() == [(2,)]
+
+
 def test_table_field_with_values_and_in_a_nested_template(con):
     numbers = con.sql("SELECT * FROM range(5) t(a)")
     low = 2

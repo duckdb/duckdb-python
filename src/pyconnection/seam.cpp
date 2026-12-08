@@ -876,6 +876,17 @@ static idx_t CatalogVersion(DuckDBPyConnection &self) {
 	return self.con.GetSources().CatalogVersion();
 }
 
+//! A boolean setting of the connection, read from its client context without a statement, since a relation asks
+//! before every step.
+static bool BoolSetting(DuckDBPyConnection &self, const string &name) {
+	auto session = OpenSession(self);
+	bool value = false;
+	if (!session.Context().TryGetCurrentSetting(Identifier(name), value)) {
+		throw InvalidInputException("No setting named '%s'", name);
+	}
+	return value;
+}
+
 static string TableKind(DuckDBPyConnection &self, const nb::object &name) {
 	auto qualified = NameFromParts(name);
 	// The session owns the context, so a close() on another thread cannot free it under this call
@@ -1549,6 +1560,8 @@ void DuckDBPySeam::InitializeConnectionMethods(nb::class_<DuckDBPyConnection> &m
 	      "reads them for as long as it exists and its transaction decides when they go",
 	      nb::arg("name"), nb::arg("sql"), nb::kw_only(), nb::arg("temporary") = false, nb::arg("replace") = false,
 	      nb::arg("sources") = nb::list());
+	m.def("_bool_setting", &BoolSetting, "A boolean setting of the connection, read without a statement",
+	      nb::arg("name"));
 	m.def("_catalog_version", &CatalogVersion,
 	      "How many statements that can change what a name binds to have run on this connection's database");
 	m.def("_own_sources", &OwnSources,
