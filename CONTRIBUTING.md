@@ -42,7 +42,7 @@ The same checks run in CI.
 * Every change, feature or bug fix, targets `main`: branch from `main` and open the pull request against `main`.
 * A fix that the 2.0 release branch `v2.0-cyanoptera` needs too still targets `main`. A maintainer gives its pull request the label `backport-v2.0`, and fixes with that label are ported to the release branch together. The release branch is not merged into `main`.
 * The one exception is a bug that exists only on an LTS release branch and not on `main`: its pull request targets that branch. The LTS branches are currently `v1.5-variegata` and `v2.0-cyanoptera`; see the [release calendar](https://duckdb.org/release_calendar#lts-releases).
-* Do not set the label and do not open a second pull request against the release branch. If the bug is also in a released version, say so in the pull request description.
+* A maintainer will set the label. Do not open a second pull request against the release branch. If the bug is also in a released version, say so in the pull request description.
 * When maintaining a branch, merge frequently with the main.
 * When maintaining a branch, submit pull requests to the main frequently.
 * If you are working on a bigger issue try to split it up into several smaller issues.
