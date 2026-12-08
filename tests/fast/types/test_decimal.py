@@ -90,7 +90,11 @@ class TestWideDecimalResults:
         assert duckdb_cursor.execute(query).fetchnumpy()["d"][0] == pytest.approx(float(digits), rel=1e-15)
 
     def test_the_arrow_export_keeps_the_engine_default(self, prices):
-        # At the default arrow_output_version the engine has no decimal256, and its error names the setting.
+        pa = pytest.importorskip("pyarrow")
+        table = prices.sql("SELECT sum(p) + sum(p) AS x FROM prices").to_arrow_table()
+        assert table.schema.field("x").type == pa.decimal256(39, 2)
+        assert table.column("x").to_pylist() == [Decimal("0.90")]
+        prices.execute("SET arrow_output_version = '1.0'")
         message = (
             r"Cannot convert DECIMAL\(39,2\) to Arrow format version 1\.0: decimals wider than 38 digits require "
             r"decimal256, SET arrow_output_version to 1\.1 or later"
