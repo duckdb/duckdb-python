@@ -688,3 +688,102 @@ class TestDatasetWithNaNInRowGroups:
         scan, filter_above = scan_of(self.con, f"SELECT x FROM arrow_t WHERE {predicate}")
         assert scan["extra_info"].get("Filters"), predicate
         assert not filter_above, predicate
+
+
+BOUNDED_RANGE_PREDICATES = [
+    "x >= 0.0 AND x <= 19.0",
+    "x > 0.0 AND x < 19.0",
+    "x >= 0.0 AND x < 19.0",
+    "x > 0.0 AND x <= 19.0",
+    "x BETWEEN 0.0 AND 19.0",
+    "x BETWEEN -0.0 AND 0.0",
+]
+
+
+@pytest.mark.parametrize("sql_type", ["DOUBLE", "FLOAT"])
+class TestDatasetRangePushdownWithNaN:
+    """Bounded float ranges push into PYTHON_ARROW_SCAN; lone lower bounds stay above the scan."""
+
+    @pytest.fixture(autouse=True)
+    def _dataset(self, duckdb_cursor, tmp_path, sql_type):
+        pq = pytest.importorskip("pyarrow.parquet")
+        ds = pytest.importorskip("pyarrow.dataset")
+        float_type = pa.float64() if sql_type == "DOUBLE" else pa.float32()
+        table = pa.table(
+            {
+                "id": list(range(1, 13)),
+                "x": pa.array(
+                    [
+                        float("nan"),
+                        -5.0,
+                        -0.0,
+                        0.0,
+                        5.0,
+                        10.0,
+                        19.0,
+                        25.0,
+                        float("inf"),
+                        float("-inf"),
+                        None,
+                        float("nan"),
+                    ],
+                    float_type,
+                ),
+                "y": pa.array(
+                    [
+                        3.0,
+                        1.0,
+                        2.0,
+                        3.0,
+                        4.0,
+                        5.0,
+                        6.0,
+                        7.0,
+                        8.0,
+                        9.0,
+                        None,
+                        float("nan"),
+                    ],
+                    float_type,
+                ),
+            }
+        )
+        pq.write_table(table, tmp_path / "ranges.parquet", row_group_size=2)
+        duckdb_cursor.register("native_range_source", table)
+        duckdb_cursor.execute("CREATE TABLE native_range_t AS SELECT * FROM native_range_source")
+        duckdb_cursor.unregister("native_range_source")
+        duckdb_cursor.register("arrow_range_t", ds.dataset(tmp_path / "ranges.parquet"))
+        self.con = duckdb_cursor
+
+    def _assert_rows_match_native(self, predicate):
+        expected = self.con.execute(f"SELECT id FROM native_range_t WHERE {predicate} ORDER BY id").fetchall()
+        actual = self.con.execute(f"SELECT id FROM arrow_range_t WHERE {predicate} ORDER BY id").fetchall()
+        assert actual == expected, f"Mismatch for predicate {predicate!r}: {actual} != {expected}"
+        return actual
+
+    @pytest.mark.parametrize("predicate", BOUNDED_RANGE_PREDICATES)
+    def test_bounded_range_pushed_to_scan(self, predicate):
+        self._assert_rows_match_native(predicate)
+        scan, filter_above = scan_of(self.con, f"SELECT id FROM arrow_range_t WHERE {predicate}")
+        assert scan["extra_info"].get("Filters"), predicate
+        assert not filter_above, predicate
+
+    def test_lone_lower_bound_not_pushed_to_scan(self):
+        predicate = "x >= 5.0"
+        rows = self._assert_rows_match_native(predicate)
+        # NaN rows (id=1, id=12) must be returned.
+        assert (1,) in rows
+        assert (12,) in rows
+        assert_query_keeps_filter_above(self.con, f"SELECT id FROM arrow_range_t WHERE {predicate}")
+
+    def test_cross_column_and_keeps_risky_conjunct_above_scan(self):
+        predicate = "x >= 0.0 AND y <= 5.0"
+        rows = self._assert_rows_match_native(predicate)
+        # Row id=1 has (x=NaN, y=3.0) and must be returned.
+        assert (1,) in rows
+        scan, filter_above = scan_of(self.con, f"SELECT id FROM arrow_range_t WHERE {predicate}")
+        assert filter_above, predicate
+        pushed_filters = scan["extra_info"].get("Filters", "")
+        if isinstance(pushed_filters, list):
+            pushed_filters = " ".join(str(f) for f in pushed_filters)
+        assert "x>=" not in pushed_filters.replace(" ", ""), pushed_filters
