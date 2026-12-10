@@ -95,6 +95,7 @@ def nan_may_satisfy(node: Node, schema: pa.Schema) -> bool:
     """Whether a NaN in a floating point column could make `node` true, as > and >= do and anything under NOT may."""
     import pyarrow as pa
 
+    risky_cols: set[tuple[str, ...]] = set()
     pending: list[tuple[Node, bool]] = [(node, False)]
     while pending:
         current, negated = pending.pop()
@@ -102,12 +103,57 @@ def nan_may_satisfy(node: Node, schema: pa.Schema) -> bool:
             case Binary(op="AND" | "OR", left=left, right=right):
                 pending.extend(((left, negated), (right, negated)))
             case Unary(op="NOT", operand=operand):
-                pending.append((operand, True))
-            case Binary(left=Col(parts=parts)) | In(operand=Col(parts=parts)) | Postfix(operand=Col(parts=parts)) if (
-                pa.types.is_floating(_resolve(schema, parts)[1])
+                pending.append((operand, not negated))
+            case Binary(op=op, left=Col(parts=parts)) if pa.types.is_floating(_resolve(schema, parts)[1]):
+                if (not negated and op in (">", ">=", "!=")) or (negated and op in ("=", "<", "<=")):
+                    risky_cols.add(parts)
+            case In(operand=Col(parts=parts)) | Postfix(op="IS NULL", operand=Col(parts=parts)) if (
+                negated and pa.types.is_floating(_resolve(schema, parts)[1])
             ):
-                if negated or (isinstance(current, Binary) and current.op in (">", ">=", "!=")):
-                    return True
+                risky_cols.add(parts)
+
+    for col in risky_cols:
+        values: dict[tuple[int, bool], bool] = {}
+        stack: list[tuple[Node, bool, bool]] = [(node, False, False)]
+        while stack:
+            current, negated, visited = stack.pop()
+            key = (id(current), negated)
+            if visited:
+                match current:
+                    case Binary(op="AND", left=left, right=right):
+                        lv, rv = values[(id(left), negated)], values[(id(right), negated)]
+                        values[key] = (lv or rv) if negated else (lv and rv)
+                    case Binary(op="OR", left=left, right=right):
+                        lv, rv = values[(id(left), negated)], values[(id(right), negated)]
+                        values[key] = (lv and rv) if negated else (lv or rv)
+                    case Unary(op="NOT", operand=operand):
+                        values[key] = values[(id(operand), not negated)]
+                continue
+            if key in values:
+                continue
+            match current:
+                case Binary(op="AND" | "OR", left=left, right=right):
+                    stack.append((current, negated, True))
+                    stack.append((right, negated, False))
+                    stack.append((left, negated, False))
+                case Unary(op="NOT", operand=operand):
+                    stack.append((current, negated, True))
+                    stack.append((operand, not negated, False))
+                case Binary(op=op, left=Col(parts=parts)) if parts == col:
+                    if op in (">", ">=", "!="):
+                        values[key] = not negated
+                    elif op in ("=", "<", "<="):
+                        values[key] = negated
+                    else:
+                        values[key] = True
+                case In(operand=Col(parts=parts)) | Postfix(op="IS NULL", operand=Col(parts=parts)) if parts == col:
+                    values[key] = negated
+                case Postfix(op="IS NOT NULL", operand=Col(parts=parts)) if parts == col:
+                    values[key] = not negated
+                case _:
+                    values[key] = True
+        if values[(id(node), False)]:
+            return True
     return False
 
 
