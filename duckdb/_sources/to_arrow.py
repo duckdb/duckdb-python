@@ -9,7 +9,7 @@ the column equals it.
 from __future__ import annotations
 
 import operator
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from duckdb._sources.nodes import Binary, Col, In, Lit, Postfix, Unary, Untranslatable, exact_value
 
@@ -91,79 +91,76 @@ def _translate(node: Node, schema: pa.Schema) -> pc.Expression:
     raise Untranslatable(node)
 
 
-def _nan_satisfies_leaf(node: Node, *, negated: bool) -> tuple[tuple[str, ...], bool] | None:
-    """Return `(parts, nan_satisfies)` for a column predicate leaf, or None for non-leaf nodes."""
+class _Leaf(NamedTuple):
+    parts: tuple[str, ...]
+    nan_satisfies: bool
+
+
+def _nan_satisfies_leaf(node: Node, *, negated: bool) -> _Leaf | None:
+    """Whether a NaN in the column of a predicate leaf makes it true, or None for a node that is not a leaf."""
     match node:
         case Binary(op=op, left=Col(parts=parts)):
             if op in (">", ">=", "!="):
-                return parts, not negated
+                return _Leaf(parts, not negated)
             if op in ("=", "<", "<="):
-                return parts, negated
-            return parts, True
+                return _Leaf(parts, negated)
+            return _Leaf(parts, True)
         case In(operand=Col(parts=parts)) | Postfix(op="IS NULL", operand=Col(parts=parts)):
-            return parts, negated
+            return _Leaf(parts, negated)
         case Postfix(op="IS NOT NULL", operand=Col(parts=parts)):
-            return parts, not negated
+            return _Leaf(parts, not negated)
     return None
 
 
 def nan_may_satisfy(node: Node, schema: pa.Schema) -> bool:
-    """Whether a NaN in a floating point column could make `node` true, as > and >= do and anything under NOT may."""
+    """Whether a NaN in some floating point column could make `node` true.
+
+    Each node is evaluated per float column, with NOT pushed down by De Morgan: a leaf on that column says whether
+    NaN satisfies it, and a leaf on any other column or a node of unknown shape may be true. Only a column with at
+    least one leaf NaN satisfies is checked, so `x IS NOT NULL` alone, which pyarrow's is_valid() evaluates as
+    DuckDB does, is accepted while `x >= 0.0 AND x IS NOT NULL` is not.
+    """
     import pyarrow as pa
 
-    risky_cols: set[tuple[str, ...]] = set()
-    pending: list[tuple[Node, bool]] = [(node, False)]
-    while pending:
-        current, negated = pending.pop()
+    nan_satisfying_cols: set[tuple[str, ...]] = set()
+    # Per node and polarity, whether a NaN in each float column may make it true; a column not listed may.
+    may_satisfy: dict[tuple[int, bool], dict[tuple[str, ...], bool]] = {}
+    # Post-order frames: (node, negated, children_evaluated)
+    stack: list[tuple[Node, bool, bool]] = [(node, False, False)]
+    while stack:
+        current, negated, children_evaluated = stack.pop()
+        key = (id(current), negated)
+        if children_evaluated:
+            match current:
+                case Binary(op=op, left=left, right=right):
+                    left_map, right_map = may_satisfy[(id(left), negated)], may_satisfy[(id(right), negated)]
+                    both = (op == "AND") != negated
+                    may_satisfy[key] = {
+                        col: (left_map.get(col, True) and right_map.get(col, True))
+                        if both
+                        else (left_map.get(col, True) or right_map.get(col, True))
+                        for col in left_map.keys() | right_map.keys()
+                    }
+                case Unary(operand=operand):
+                    may_satisfy[key] = may_satisfy[(id(operand), not negated)]
+            continue
+        if key in may_satisfy:
+            continue
         match current:
             case Binary(op="AND" | "OR", left=left, right=right):
-                pending.extend(((left, negated), (right, negated)))
+                stack.extend(((current, negated, True), (right, negated, False), (left, negated, False)))
             case Unary(op="NOT", operand=operand):
-                pending.append((operand, not negated))
-            case Postfix(op="IS NOT NULL"):
-                # pyarrow's is_valid() already matches DuckDB on NaN.
-                pass
+                stack.extend(((current, negated, True), (operand, not negated, False)))
             case _:
                 leaf = _nan_satisfies_leaf(current, negated=negated)
-                if leaf is not None:
-                    parts, satisfies = leaf
-                    if satisfies and pa.types.is_floating(_resolve(schema, parts)[1]):
-                        risky_cols.add(parts)
-
-    for col in risky_cols:
-        may_satisfy: dict[tuple[int, bool], bool] = {}
-        # Post-order traversal frames: (node, negated, children_evaluated)
-        stack: list[tuple[Node, bool, bool]] = [(node, False, False)]
-        while stack:
-            current, negated, children_evaluated = stack.pop()
-            key = (id(current), negated)
-            if children_evaluated:
-                match current:
-                    case Binary(op="AND", left=left, right=right):
-                        lv, rv = may_satisfy[(id(left), negated)], may_satisfy[(id(right), negated)]
-                        may_satisfy[key] = (lv or rv) if negated else (lv and rv)
-                    case Binary(op="OR", left=left, right=right):
-                        lv, rv = may_satisfy[(id(left), negated)], may_satisfy[(id(right), negated)]
-                        may_satisfy[key] = (lv and rv) if negated else (lv or rv)
-                    case Unary(op="NOT", operand=operand):
-                        may_satisfy[key] = may_satisfy[(id(operand), not negated)]
-                continue
-            if key in may_satisfy:
-                continue
-            match current:
-                case Binary(op="AND" | "OR", left=left, right=right):
-                    stack.append((current, negated, True))
-                    stack.append((right, negated, False))
-                    stack.append((left, negated, False))
-                case Unary(op="NOT", operand=operand):
-                    stack.append((current, negated, True))
-                    stack.append((operand, not negated, False))
-                case _:
-                    leaf = _nan_satisfies_leaf(current, negated=negated)
-                    may_satisfy[key] = leaf[1] if leaf is not None and leaf[0] == col else True
-        if may_satisfy[(id(node), False)]:
-            return True
-    return False
+                if leaf is None or not pa.types.is_floating(_resolve(schema, leaf.parts)[1]):
+                    may_satisfy[key] = {}
+                    continue
+                may_satisfy[key] = {leaf.parts: leaf.nan_satisfies}
+                if leaf.nan_satisfies and not (isinstance(current, Postfix) and current.op == "IS NOT NULL"):
+                    nan_satisfying_cols.add(leaf.parts)
+    root = may_satisfy[(id(node), False)]
+    return any(root.get(col, True) for col in nan_satisfying_cols)
 
 
 def _refuse_unfilterable(schema: pa.Schema) -> None:
