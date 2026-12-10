@@ -34,6 +34,7 @@ from _pushdown_helpers import (
     COMPARISON_CASES,
     _find_arrow_scan_nodes,
     assert_query_keeps_filter_above,
+    assert_rows_match_native,
     explain_physical_plan,
     to_polars_dataframe,
     to_polars_lazyframe,
@@ -720,9 +721,7 @@ class TestRegressions:
         duckdb_cursor.register("arrow_table", lf)
         duckdb_cursor.execute("CREATE TABLE _pn_range AS SELECT * FROM arrow_table")
         _assert_pushed(duckdb_cursor, f"SELECT id FROM arrow_table WHERE {predicate}")
-        actual = duckdb_cursor.execute(f"SELECT id FROM arrow_table WHERE {predicate} ORDER BY id").fetchall()
-        expected = duckdb_cursor.execute(f"SELECT id FROM _pn_range WHERE {predicate} ORDER BY id").fetchall()
-        assert actual == expected
+        assert_rows_match_native(duckdb_cursor, "_pn_range", "arrow_table", predicate)
 
 
 # ===========================================================================

@@ -20,6 +20,7 @@ from _pushdown_helpers import (
     _find_arrow_scan_nodes,
     arrow_scan_block,
     assert_query_keeps_filter_above,
+    assert_rows_match_native,
     scan_of,
     to_arrow_dataset,
     to_arrow_table,
@@ -758,10 +759,7 @@ class TestDatasetRangePushdownWithNaN:
         self.con = duckdb_cursor
 
     def _assert_rows_match_native(self, predicate):
-        expected = self.con.execute(f"SELECT id FROM native_range_t WHERE {predicate} ORDER BY id").fetchall()
-        actual = self.con.execute(f"SELECT id FROM arrow_range_t WHERE {predicate} ORDER BY id").fetchall()
-        assert actual == expected, f"Mismatch for predicate {predicate!r}: {actual} != {expected}"
-        return actual
+        return assert_rows_match_native(self.con, "native_range_t", "arrow_range_t", predicate)
 
     @pytest.mark.parametrize("predicate", BOUNDED_RANGE_PREDICATES)
     def test_bounded_range_pushed_to_scan(self, predicate):
@@ -786,6 +784,4 @@ class TestDatasetRangePushdownWithNaN:
         scan, filter_above = scan_of(self.con, f"SELECT id FROM arrow_range_t WHERE {predicate}")
         assert filter_above, predicate
         pushed_filters = scan["extra_info"].get("Filters", "")
-        if isinstance(pushed_filters, list):
-            pushed_filters = " ".join(str(f) for f in pushed_filters)
-        assert "x>=" not in pushed_filters.replace(" ", ""), pushed_filters
+        assert '"x"' not in pushed_filters, pushed_filters
