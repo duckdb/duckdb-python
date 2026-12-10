@@ -697,6 +697,8 @@ BOUNDED_RANGE_PREDICATES = [
     "x > 0.0 AND x <= 19.0",
     "x BETWEEN 0.0 AND 19.0",
     "x BETWEEN -0.0 AND 0.0",
+    "x BETWEEN 0.0 AND 19.0 AND y BETWEEN 2.0 AND 6.0",
+    "x >= 0.0 AND x <= 19.0 AND y >= 2.0 AND y <= 6.0",
 ]
 
 

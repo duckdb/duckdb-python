@@ -836,6 +836,23 @@ class TestNanMaySatisfy:
         assert adapt(ds.dataset(table)).accepts(node) is True
         assert adapt(pl.from_arrow(table).lazy()).accepts(node) is True
 
+    def test_multi_column_bounded_float_ranges_are_accepted(self, pl):
+        table = self._float_table()
+        x_range = Binary(
+            "AND",
+            Binary(">=", Col(("x",)), Lit(0.0, "DOUBLE")),
+            Binary("<=", Col(("x",)), Lit(19.0, "DOUBLE")),
+        )
+        y_range = Binary(
+            "AND",
+            Binary(">=", Col(("y",)), Lit(2.0, "DOUBLE")),
+            Binary("<=", Col(("y",)), Lit(6.0, "DOUBLE")),
+        )
+        node = Binary("AND", x_range, y_range)
+        assert nan_may_satisfy(node, table.schema) is False
+        assert adapt(ds.dataset(table)).accepts(node) is True
+        assert adapt(pl.from_arrow(table).lazy()).accepts(node) is True
+
     @pytest.mark.parametrize(
         "node",
         [
@@ -856,6 +873,18 @@ class TestNanMaySatisfy:
                     Binary("<=", Col(("y",)), Lit(5.0, "DOUBLE")),
                 ),
                 id="cross-column-and",
+            ),
+            pytest.param(
+                Binary(
+                    "AND",
+                    Binary(
+                        "AND",
+                        Binary(">=", Col(("x",)), Lit(0.0, "DOUBLE")),
+                        Binary("<=", Col(("x",)), Lit(19.0, "DOUBLE")),
+                    ),
+                    Binary(">=", Col(("y",)), Lit(2.0, "DOUBLE")),
+                ),
+                id="bounded-and-unbounded-other-col",
             ),
             pytest.param(
                 Binary(
