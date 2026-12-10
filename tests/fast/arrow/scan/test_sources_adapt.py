@@ -26,6 +26,7 @@ from duckdb._sources.pyarrow import (  # noqa: E402
     PyArrowTableSource,
     ScannerSource,
 )
+from duckdb._sources.to_arrow import nan_may_satisfy  # noqa: E402
 
 GREATER = Binary(">", Col(("n",)), Lit(1, "BIGINT"))
 
@@ -787,6 +788,109 @@ class TestAccepts:
         stream, projected = source.stream(None, ())
         assert not projected
         assert read(stream).column("other").to_pylist() == other.to_pylist()
+
+
+class TestNanMaySatisfy:
+    @staticmethod
+    def _float_table(pa_type=None) -> pa.Table:
+        pa_type = pa_type or pa.float64()
+        return pa.table({"x": pa.array([0.0, 1.0], pa_type), "y": pa.array([0.0, 1.0], pa_type)})
+
+    @pytest.mark.parametrize(
+        ("pa_type", "sql_type"),
+        [
+            pytest.param(pa.float64(), "DOUBLE", id="float64"),
+            pytest.param(pa.float32(), "FLOAT", id="float32"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("lo_op", "lo_val", "hi_op", "hi_val"),
+        [
+            pytest.param(">=", 0.0, "<=", 19.0, id="ge-and-le"),
+            pytest.param(">", 0.0, "<", 19.0, id="gt-and-lt"),
+            pytest.param(">=", 0.0, "<", 19.0, id="ge-and-lt"),
+            pytest.param(">", 0.0, "<=", 19.0, id="gt-and-le"),
+            pytest.param(">=", -0.0, "<=", 0.0, id="neg-zero-to-zero"),
+        ],
+    )
+    def test_bounded_float_ranges_are_accepted(self, pl, pa_type, sql_type, lo_op, lo_val, hi_op, hi_val):
+        table = self._float_table(pa_type)
+        node = Binary(
+            "AND",
+            Binary(lo_op, Col(("x",)), Lit(lo_val, sql_type)),
+            Binary(hi_op, Col(("x",)), Lit(hi_val, sql_type)),
+        )
+        assert nan_may_satisfy(node, table.schema) is False
+        assert adapt(ds.dataset(table)).accepts(node) is True
+        assert adapt(pl.from_arrow(table).lazy()).accepts(node) is True
+
+    def test_double_negated_range_is_accepted(self, pl):
+        table = self._float_table()
+        bounded = Binary(
+            "AND",
+            Binary(">=", Col(("x",)), Lit(0.0, "DOUBLE")),
+            Binary("<=", Col(("x",)), Lit(19.0, "DOUBLE")),
+        )
+        node = Unary("NOT", Unary("NOT", bounded))
+        assert nan_may_satisfy(node, table.schema) is False
+        assert adapt(ds.dataset(table)).accepts(node) is True
+        assert adapt(pl.from_arrow(table).lazy()).accepts(node) is True
+
+    @pytest.mark.parametrize(
+        "node",
+        [
+            pytest.param(Binary(">=", Col(("x",)), Lit(5.0, "DOUBLE")), id="lone-ge"),
+            pytest.param(Binary(">", Col(("x",)), Lit(5.0, "DOUBLE")), id="lone-gt"),
+            pytest.param(
+                Binary(
+                    "AND",
+                    Binary(">=", Col(("x",)), Lit(0.0, "DOUBLE")),
+                    Postfix("IS NOT NULL", Col(("x",))),
+                ),
+                id="ge-and-is-not-null",
+            ),
+            pytest.param(
+                Binary(
+                    "AND",
+                    Binary(">=", Col(("x",)), Lit(0.0, "DOUBLE")),
+                    Binary("<=", Col(("y",)), Lit(5.0, "DOUBLE")),
+                ),
+                id="cross-column-and",
+            ),
+            pytest.param(
+                Binary(
+                    "OR",
+                    Binary(">=", Col(("x",)), Lit(0.0, "DOUBLE")),
+                    Binary("<=", Col(("x",)), Lit(19.0, "DOUBLE")),
+                ),
+                id="disjunction",
+            ),
+            pytest.param(
+                Unary(
+                    "NOT",
+                    Binary(
+                        "AND",
+                        Binary(">=", Col(("x",)), Lit(0.0, "DOUBLE")),
+                        Binary("<=", Col(("x",)), Lit(19.0, "DOUBLE")),
+                    ),
+                ),
+                id="negated-range",
+            ),
+        ],
+    )
+    def test_unbounded_or_unsafe_float_predicates_are_refused(self, pl, node):
+        table = self._float_table()
+        assert nan_may_satisfy(node, table.schema) is True
+        assert adapt(ds.dataset(table)).accepts(node) is False
+        assert adapt(pl.from_arrow(table).lazy()).accepts(node) is False
+
+    @pytest.mark.parametrize("op", ["AND", "OR"])
+    def test_deep_boolean_tree_does_not_hit_recursion_limit(self, op):
+        schema = self._float_table().schema
+        node = Binary(">=", Col(("x",)), Lit(0.0, "DOUBLE"))
+        for i in range(1, 1500):
+            node = Binary(op, node, Binary(">=", Col(("x",)), Lit(float(i), "DOUBLE")))
+        assert nan_may_satisfy(node, schema) is True
 
 
 def test_importing_the_sources_imports_no_data_library():
