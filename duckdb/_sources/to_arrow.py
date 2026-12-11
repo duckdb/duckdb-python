@@ -123,44 +123,37 @@ def nan_may_satisfy(node: Node, schema: pa.Schema) -> bool:
     import pyarrow as pa
 
     nan_satisfying_cols: set[tuple[str, ...]] = set()
-    # Per node and polarity, the float columns a NaN in cannot make it true; any other column may. A parent consumes
-    # its children's sets, AND by union and OR by intersection, merging the smaller into the larger to stay linear.
-    nan_refuted: dict[tuple[int, bool], set[tuple[str, ...]]] = {}
+    # Post-order value stack: per evaluated subtree, the float columns a NaN in cannot make it true; any other column
+    # may. A Binary parent consumes its children's sets, AND by union and OR by intersection, merging the smaller into
+    # the larger to stay linear.
+    refuted: list[set[tuple[str, ...]]] = []
     # Post-order frames: (node, negated, children_evaluated)
     stack: list[tuple[Node, bool, bool]] = [(node, False, False)]
     while stack:
         current, negated, children_evaluated = stack.pop()
-        key = (id(current), negated)
         if children_evaluated:
-            match current:
-                case Binary(left=left, right=right) if left is right:
-                    nan_refuted[key] = nan_refuted.pop((id(left), negated))
-                case Binary(op=op, left=left, right=right):
-                    small, large = sorted(
-                        (nan_refuted.pop((id(left), negated)), nan_refuted.pop((id(right), negated))), key=len
-                    )
-                    if (op == "AND") != negated:
-                        large |= small
-                    else:
-                        large &= small
-                    nan_refuted[key] = large
-                case Unary(operand=operand):
-                    nan_refuted[key] = nan_refuted.pop((id(operand), not negated))
+            if isinstance(current, Binary):
+                small, large = sorted((refuted.pop(), refuted.pop()), key=len)
+                if (current.op == "AND") != negated:
+                    large |= small
+                else:
+                    large &= small
+                refuted.append(large)
             continue
         match current:
             case Binary(op="AND" | "OR", left=left, right=right):
                 stack.extend(((current, negated, True), (right, negated, False), (left, negated, False)))
             case Unary(op="NOT", operand=operand):
-                stack.extend(((current, negated, True), (operand, not negated, False)))
+                stack.append((operand, not negated, False))
             case _:
                 leaf = _nan_satisfies_leaf(current, negated=negated)
                 if leaf is None or not pa.types.is_floating(_resolve(schema, leaf.parts)[1]):
-                    nan_refuted[key] = set()
+                    refuted.append(set())
                     continue
-                nan_refuted[key] = set() if leaf.nan_satisfies else {leaf.parts}
+                refuted.append(set() if leaf.nan_satisfies else {leaf.parts})
                 if leaf.nan_satisfies and not (isinstance(current, Postfix) and current.op == "IS NOT NULL"):
                     nan_satisfying_cols.add(leaf.parts)
-    return not nan_satisfying_cols <= nan_refuted[(id(node), False)]
+    return not nan_satisfying_cols <= refuted[0]
 
 
 def _refuse_unfilterable(schema: pa.Schema) -> None:
