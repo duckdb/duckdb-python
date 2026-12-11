@@ -34,6 +34,7 @@ from _pushdown_helpers import (
     COMPARISON_CASES,
     _find_arrow_scan_nodes,
     assert_query_keeps_filter_above,
+    assert_rows_match_native,
     explain_physical_plan,
     to_polars_dataframe,
     to_polars_lazyframe,
@@ -700,6 +701,27 @@ class TestRegressions:
             return sum(1 for v in vals if v != v), sorted(v for v in vals if v == v)
 
         assert summarize(rows_polars) == summarize(rows_duck)
+
+    @pytest.mark.parametrize(
+        "predicate",
+        [
+            pytest.param("x BETWEEN 0.0 AND 19.0", id="single_column_between"),
+            pytest.param("x BETWEEN 0.0 AND 19.0 AND y BETWEEN 2.0 AND 6.0", id="multi_column_between"),
+        ],
+    )
+    def test_bounded_float_range_is_pushed_and_matches_native(self, duckdb_cursor, predicate):
+        """A bounded float range pushes into a Polars LazyFrame scan and excludes NaN and NULL rows."""
+        lf = pl.LazyFrame(
+            {
+                "id": list(range(1, 10)),
+                "x": [float("nan"), -5.0, -0.0, 0.0, 5.0, 19.0, 25.0, float("inf"), None],
+                "y": [3.0, 1.0, 2.0, 3.0, 4.0, 6.0, 7.0, 8.0, None],
+            }
+        )
+        duckdb_cursor.register("arrow_table", lf)
+        duckdb_cursor.execute("CREATE TABLE _pn_range AS SELECT * FROM arrow_table")
+        _assert_pushed(duckdb_cursor, f"SELECT id FROM arrow_table WHERE {predicate}")
+        assert_rows_match_native(duckdb_cursor, "_pn_range", "arrow_table", predicate)
 
 
 # ===========================================================================
