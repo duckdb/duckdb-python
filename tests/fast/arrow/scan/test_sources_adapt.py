@@ -831,6 +831,21 @@ class TestNanMaySatisfy:
         node = Unary("NOT", Unary("NOT", _range("x", 0.0, 19.0)))
         self._assert_nan_may_satisfy(pl, self._float_table(), node, expected=False)
 
+    def test_negated_disjunction_range_is_accepted(self, pl):
+        node = Unary(
+            "NOT",
+            Binary("OR", Binary("<", Col(("x",)), Lit(0.0, "DOUBLE")), Binary(">", Col(("x",)), Lit(19.0, "DOUBLE"))),
+        )
+        self._assert_nan_may_satisfy(pl, self._float_table(), node, expected=False)
+
+    def test_shared_subexpressions_do_not_collide(self):
+        schema = self._float_table().schema
+        ge = Binary(">=", Col(("x",)), Lit(0.0, "DOUBLE"))
+        le = Binary("<=", Col(("x",)), Lit(19.0, "DOUBLE"))
+        assert nan_may_satisfy(Binary("AND", ge, ge), schema) is True
+        assert nan_may_satisfy(Binary("AND", ge, Binary("OR", ge, le)), schema) is True
+        assert nan_may_satisfy(Binary("AND", le, Binary("OR", le, ge)), schema) is False
+
     def test_multi_column_bounded_float_ranges_are_accepted(self, pl):
         node = Binary("AND", _range("x", 0.0, 19.0), _range("y", 2.0, 6.0))
         self._assert_nan_may_satisfy(pl, self._float_table(), node, expected=False)
