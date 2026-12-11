@@ -874,6 +874,17 @@ class TestNanMaySatisfy:
             node = Binary(op, node, Binary(">=", Col(("x",)), Lit(float(i), "DOUBLE")))
         assert nan_may_satisfy(node, schema) is True
 
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("bool_op", ["AND", "OR"])
+    @pytest.mark.parametrize(("cmp_op", "expected"), [("=", False), (">", True)])
+    def test_wide_tree_over_distinct_columns_is_linear(self, bool_op, cmp_op, expected):
+        n = 20_000
+        schema = pa.schema([(f"x{i}", pa.float64()) for i in range(n)])
+        node = Binary(cmp_op, Col(("x0",)), Lit(0.0, "DOUBLE"))
+        for i in range(1, n):
+            node = Binary(bool_op, node, Binary(cmp_op, Col((f"x{i}",)), Lit(0.0, "DOUBLE")))
+        assert nan_may_satisfy(node, schema) is expected
+
 
 def test_importing_the_sources_imports_no_data_library():
     code = textwrap.dedent(

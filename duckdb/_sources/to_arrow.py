@@ -123,8 +123,9 @@ def nan_may_satisfy(node: Node, schema: pa.Schema) -> bool:
     import pyarrow as pa
 
     nan_satisfying_cols: set[tuple[str, ...]] = set()
-    # Per node and polarity, whether a NaN in each float column may make it true; a column not listed may.
-    may_satisfy: dict[tuple[int, bool], dict[tuple[str, ...], bool]] = {}
+    # Per node and polarity, the float columns a NaN in cannot make it true; any other column may. A parent consumes
+    # its children's sets, AND by union and OR by intersection, merging the smaller into the larger to stay linear.
+    nan_refuted: dict[tuple[int, bool], set[tuple[str, ...]]] = {}
     # Post-order frames: (node, negated, children_evaluated)
     stack: list[tuple[Node, bool, bool]] = [(node, False, False)]
     while stack:
@@ -132,19 +133,19 @@ def nan_may_satisfy(node: Node, schema: pa.Schema) -> bool:
         key = (id(current), negated)
         if children_evaluated:
             match current:
+                case Binary(left=left, right=right) if left is right:
+                    nan_refuted[key] = nan_refuted.pop((id(left), negated))
                 case Binary(op=op, left=left, right=right):
-                    left_map, right_map = may_satisfy[(id(left), negated)], may_satisfy[(id(right), negated)]
-                    both = (op == "AND") != negated
-                    may_satisfy[key] = {
-                        col: (left_map.get(col, True) and right_map.get(col, True))
-                        if both
-                        else (left_map.get(col, True) or right_map.get(col, True))
-                        for col in left_map.keys() | right_map.keys()
-                    }
+                    small, large = sorted(
+                        (nan_refuted.pop((id(left), negated)), nan_refuted.pop((id(right), negated))), key=len
+                    )
+                    if (op == "AND") != negated:
+                        large |= small
+                    else:
+                        large &= small
+                    nan_refuted[key] = large
                 case Unary(operand=operand):
-                    may_satisfy[key] = may_satisfy[(id(operand), not negated)]
-            continue
-        if key in may_satisfy:
+                    nan_refuted[key] = nan_refuted.pop((id(operand), not negated))
             continue
         match current:
             case Binary(op="AND" | "OR", left=left, right=right):
@@ -154,13 +155,12 @@ def nan_may_satisfy(node: Node, schema: pa.Schema) -> bool:
             case _:
                 leaf = _nan_satisfies_leaf(current, negated=negated)
                 if leaf is None or not pa.types.is_floating(_resolve(schema, leaf.parts)[1]):
-                    may_satisfy[key] = {}
+                    nan_refuted[key] = set()
                     continue
-                may_satisfy[key] = {leaf.parts: leaf.nan_satisfies}
+                nan_refuted[key] = set() if leaf.nan_satisfies else {leaf.parts}
                 if leaf.nan_satisfies and not (isinstance(current, Postfix) and current.op == "IS NOT NULL"):
                     nan_satisfying_cols.add(leaf.parts)
-    root = may_satisfy[(id(node), False)]
-    return any(root.get(col, True) for col in nan_satisfying_cols)
+    return not nan_satisfying_cols <= nan_refuted[(id(node), False)]
 
 
 def _refuse_unfilterable(schema: pa.Schema) -> None:
