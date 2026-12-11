@@ -1325,12 +1325,11 @@ void NumpyScan::Scan(ClientContext &context, PandasColumnBindData &bind_data, id
 
 		switch (bind_data.numpy_type.type) {
 		case NumpyNullableType::DATETIME_NS:
-			if (bind_data.numpy_type.has_timezone) {
-				// Our timezone type is US, so we need to convert from NS to US
-				convert_func = Timestamp::FromEpochNanoSeconds;
-			} else {
-				convert_func = Timestamp::FromEpochMicroSeconds;
-			}
+		case NumpyNullableType::DATETIME_US:
+			// The bound timestamp type stores the same unit as the input.
+			convert_func = [](int64_t value) {
+				return timestamp_t(value);
+			};
 			break;
 		case NumpyNullableType::DATETIME_MS:
 			if (bind_data.numpy_type.has_timezone) {
@@ -1339,9 +1338,6 @@ void NumpyScan::Scan(ClientContext &context, PandasColumnBindData &bind_data, id
 			} else {
 				convert_func = Timestamp::FromEpochMicroSeconds;
 			}
-			break;
-		case NumpyNullableType::DATETIME_US:
-			convert_func = Timestamp::FromEpochMicroSeconds;
 			break;
 		case NumpyNullableType::DATETIME_S:
 			if (bind_data.numpy_type.has_timezone) {

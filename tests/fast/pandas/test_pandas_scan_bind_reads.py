@@ -169,7 +169,7 @@ FRAME_COLUMNS = {
     ),
     "datetime_tz": ColumnCase(
         lambda: pd.Series(_TZ_TIMES),
-        "TIMESTAMP WITH TIME ZONE",
+        "TIMESTAMPTZ_NS" if _TZ_TIMES.dtype.unit == "ns" else "TIMESTAMP WITH TIME ZONE",
         [timestamp.to_pydatetime() for timestamp in _TZ_TIMES],
     ),
     "datetime_naive": ColumnCase(
