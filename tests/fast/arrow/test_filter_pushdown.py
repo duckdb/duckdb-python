@@ -37,6 +37,7 @@ from _pushdown_helpers import (
     ARROW_FACTORIES_WITH_DATASET,
     COMPARABLE_TYPES,
     COMPARISON_CASES,
+    assert_fully_pushed,
     assert_plan_keeps_filter_above,
     explain_physical_plan,
     to_arrow_table,
@@ -833,3 +834,16 @@ class TestTableKeepsFiltersAbove:
         assert duckdb_cursor.execute("SELECT count(*) FROM arrow_table WHERE a NOT IN (1, 5, 100)").fetchall() == [
             (997,)
         ]
+
+
+def test_nanosecond_timestamp_filter_is_pushed(duckdb_cursor):
+    # pandas, NumPy and xarray time columns are nanoseconds; their constants must reach the source exactly.
+    counts = [0, 1, 2, 1_500, 3_000, None]
+    duckdb_cursor.register("nanos", pa_ds.dataset(pa.table({"t": pa.array(counts, pa.timestamp("ns"))})))
+    query = "SELECT * FROM nanos WHERE t > TIMESTAMP_NS '1970-01-01 00:00:00.000000001'"
+    assert_fully_pushed(duckdb_cursor, query, 3)
+    rows = duckdb_cursor.execute(
+        "SELECT epoch_ns(t) FROM nanos WHERE t IN "
+        "(TIMESTAMP_NS '1970-01-01 00:00:00.000000002', TIMESTAMP_NS '1970-01-01 00:00:00.0000015') ORDER BY 1"
+    ).fetchall()
+    assert rows == [(2,), (1_500,)]

@@ -106,6 +106,14 @@ COMPARABLE_TYPES: list[TypedCase] = [
     TypedCase("date", "DATE", "'2000-01-01'", "'2000-10-01'", "'2010-01-01'"),
     TypedCase("time", "TIME", "'00:01:00'", "'00:10:00'", "'01:00:00'"),
     TypedCase("timestamp", "TIMESTAMP", "'2008-01-01 00:00:01'", "'2010-01-01 10:00:01'", "'2020-03-01 10:00:01'"),
+    # One nanosecond apart, which only an exact nanosecond constant tells apart.
+    TypedCase(
+        "timestamp_ns",
+        "TIMESTAMP_NS",
+        "'2010-01-01 10:00:01'",
+        "'2010-01-01 10:00:01.000000001'",
+        "'2010-01-01 10:00:01.000000002'",
+    ),
     TypedCase("timestamptz", "TIMESTAMPTZ", "'2008-01-01 00:00:01'", "'2010-01-01 10:00:01'", "'2020-03-01 10:00:01'"),
 ]
 

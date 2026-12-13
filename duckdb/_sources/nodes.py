@@ -5,7 +5,8 @@ A tree holds `Binary` for AND, OR and the comparisons = != < <= > >= of a `Col` 
 arrives as AND of two comparisons. `Col.parts` is the declared column name followed by the struct field names that
 lead into it. `Lit.type` is the engine's name for the constant's type, which is exactly the column's type, such as
 "INTEGER" or "DECIMAL(10,2)"; a "TIMESTAMP WITH TIME ZONE" value is the instant as an int count of microseconds
-since the epoch, and every other value is the plain Python value.
+since the epoch, a "TIMESTAMP_NS" value is an int count of nanoseconds since the epoch, and every other value is the
+plain Python value.
 """
 
 from __future__ import annotations
@@ -163,7 +164,7 @@ def exact_value(constant: Lit) -> bool:
     value, type_text = constant.value, constant.type
     if type_text == "BOOLEAN":
         return isinstance(value, bool)
-    if type_text in _INTEGER_RANGES or type_text == "TIMESTAMP WITH TIME ZONE":
+    if type_text in _INTEGER_RANGES or type_text in ("TIMESTAMP WITH TIME ZONE", "TIMESTAMP_NS"):
         low, high = _INTEGER_RANGES.get(type_text, (-(1 << 63), (1 << 63) - 1))
         return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
     if type_text in ("FLOAT", "DOUBLE"):
@@ -232,6 +233,12 @@ def _literal(value: object, type_text: str) -> str:
     if type_text == "TIMESTAMP WITH TIME ZONE" and isinstance(value, int):
         moment = datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=value)
         return f"TIMESTAMPTZ '{moment.date().isoformat()} {_clock(moment)}+00'"
+    if type_text == "TIMESTAMP_NS" and isinstance(value, int):
+        micros, nanos = divmod(value, 1_000)
+        moment = datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=micros)
+        fraction = f".{moment.microsecond * 1_000 + nanos:09d}".rstrip("0") if moment.microsecond or nanos else ""
+        clock = f"{moment.hour:02d}:{moment.minute:02d}:{moment.second:02d}{fraction}"
+        return f"TIMESTAMP_NS '{moment.date().isoformat()} {clock}'"
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
