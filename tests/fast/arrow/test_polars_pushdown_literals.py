@@ -1094,15 +1094,15 @@ class TestDecimalLiteralPushdown:
 
 class TestColumnTypePushdown:
     # BIT reaches polars as a Binary, TIME_NS and TIME WITH TIME ZONE as a Time, and HUGEINT and UHUGEINT, which hold
-    # 39 digits, as a Decimal(38, 0); the engine compares each by its own type and raises or keeps other rows than
-    # polars
+    # 39 digits, as a Decimal(38, 0), UHUGEINT only from Arrow format version 1.0 and below 2**127; the engine compares
+    # each by its own type and raises or keeps other rows than polars
     @pytest.mark.parametrize(
         ("data_type", "values", "predicate"),
         [
             pytest.param("BIT", ["0101", "1"], pl.col("a") == b"\x01", id="BIT"),
             pytest.param("TIMETZ", ["12:00:00+05", "03:00:00+00"], pl.col("a") == datetime.time(12), id="TIMETZ"),
             pytest.param("TIME_NS", ["12:00:00.000001", "11:00:00"], pl.col("a") > datetime.time(12), id="TIME_NS"),
-            pytest.param("UHUGEINT", [2**128 - 1, 5], pl.col("a") < 0, id="UHUGEINT"),
+            pytest.param("UHUGEINT", [2**127 - 1, 5], pl.col("a") > 5, id="UHUGEINT"),
             pytest.param("HUGEINT", [2**127 - 1, 5], pl.col("a") == 5, id="HUGEINT"),
         ],
     )
@@ -1110,6 +1110,7 @@ class TestColumnTypePushdown:
         self, data_type, values, predicate, duckdb_cursor, pushdowns
     ):
         duckdb_cursor.execute("SET TimeZone = 'UTC'")
+        duckdb_cursor.execute("SET arrow_output_version = '1.0'")
         duckdb_cursor.execute(f"CREATE TABLE t (a {data_type}, s VARCHAR)")
         duckdb_cursor.executemany("INSERT INTO t VALUES (?, 'x')", [(value,) for value in [*values, None]])
         lazy_df = duckdb_cursor.table("t").pl(lazy=True)

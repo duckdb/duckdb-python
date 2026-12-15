@@ -1,5 +1,6 @@
 import datetime
 import json
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -776,6 +777,22 @@ class TestPolars:
           } }
         """
         assert _pl_tree_to_sql(json.loads(scalar_decimal_scale)) == "1"
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_uhugeint_reaches_polars_from_arrow_format_version_1_0(self, duckdb_cursor, lazy):
+        rel = duckdb_cursor.sql("SELECT 5::UHUGEINT AS u, row(6::UHUGEINT) AS r")
+        # The default exports a UHUGEINT as decimal256(39, 0), which polars does not import.
+        assert rel.to_arrow_table().schema.field("u").type == arrow.decimal256(39, 0)
+        duckdb_cursor.execute("SET arrow_output_version = '1.0'")
+        frame = rel.pl(lazy=lazy)
+        frame = frame.collect() if lazy else frame
+        assert frame.schema == pl.Schema({"u": pl.Decimal(38, 0), "r": pl.Struct({"element1": pl.Decimal(38, 0)})})
+        assert frame.to_dicts() == [{"u": Decimal(5), "r": {"element1": Decimal(6)}}]
+
+    def test_a_uhugeint_from_2_to_the_127_does_not_fit_arrow_format_version_1_0(self, duckdb_cursor):
+        duckdb_cursor.execute("SET arrow_output_version = '1.0'")
+        with pytest.raises(duckdb.InvalidInputException, match="does not fit in a decimal128"):
+            duckdb_cursor.sql(f"SELECT {2**127}::UHUGEINT AS u").pl()
 
     def test_cast_node_unwraps_a_literal_and_refuses_a_column(self):
         """A cast of a literal goes, the literal renders with its own type; a cast of a column keeps its semantics."""
