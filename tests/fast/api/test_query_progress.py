@@ -1,8 +1,8 @@
 import contextlib
+import itertools
 import subprocess
 import sys
 import threading
-import time
 
 import pytest
 
@@ -10,48 +10,52 @@ import duckdb
 
 
 class TestQueryProgress:
+    @pytest.mark.timeout(60)
     def test_query_progress(self, reraise):
         conn = duckdb.connect()
+        # One thread runs the whole query, so the query stands still while paced() waits for the test.
+        conn.sql("set threads=1")
         conn.sql("set enable_progress_bar_print=false")
         conn.sql("set progress_bar_time=0")
-        conn.sql("create table t as (select range as n from range(10000000))")
+        conn.sql("create table t as (select range as n from range(1000000))")
+        paused = threading.Semaphore(0)
+        resume = threading.Semaphore(0)
+        released = threading.Event()
+        calls = itertools.count(1)
+
+        def paced(n: int) -> int:
+            if next(calls) % 2048 == 0 and not released.is_set():
+                paused.release()
+                resume.acquire()
+            return n
+
+        conn.create_function("paced", paced, ["BIGINT"], "BIGINT")
 
         def thread_target() -> None:
-            # run a very slow query which hopefully isn't too memory intensive.
             with reraise, contextlib.suppress(duckdb.InterruptException):
-                conn.execute("select max(sha1(n::varchar)) from t").fetchall()
+                conn.execute("select max(paced(n)) from t").fetchall()
+
+        def progress_at_next_pause() -> float:
+            while not paused.acquire(timeout=0.1):
+                assert thread.is_alive(), "the query ended before its progress rose twice"
+            progress = conn.query_progress()
+            resume.release()
+            return progress
 
         thread = threading.Thread(target=thread_target)
         thread.start()
-
-        # monitor the query running in the thread, wait for progress > 0
-        # the 'for/else' is just so the test times out after 5 seconds if the
-        # query never progresses.  This will also fail if the query is too
-        # quick as it will be back at -1 as soon as the query is finished.
-
-        for _ in range(500):
-            assert thread.is_alive(), "query finished too quick"
-            if (qp1 := conn.query_progress()) > 0:
-                break
-            time.sleep(0.01)
-        else:
-            pytest.fail("query start timeout")
-
-        # keep monitoring and wait for the progress to increase
-        for _ in range(500):
-            assert thread.is_alive(), "query finished too quick"
-            if (qp2 := conn.query_progress()) > qp1:
-                break
-            time.sleep(0.01)
-        else:
-            pytest.fail("query progress timeout")
-
-        # check that progress numbers are sensible
-        assert 100 >= qp2 > qp1 > 0
-
-        # kill the query to reduce CPU usage.
-        conn.interrupt()
-        thread.join()
+        try:
+            while (qp1 := progress_at_next_pause()) <= 0:
+                pass
+            while (qp2 := progress_at_next_pause()) <= qp1:
+                pass
+            assert 100 >= qp2 > qp1 > 0
+        finally:
+            conn.interrupt()
+            released.set()
+            resume.release()
+            thread.join()
+            conn.close()
 
     def test_query_progress_closed_connection(self):
         conn = duckdb.connect()
