@@ -20,7 +20,7 @@ import struct
 import sys
 import warnings
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, SupportsIndex, cast, overload
 
 import _duckdb
 
@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     import builtins
     from collections.abc import Callable, Iterator, Sequence
     from types import FrameType
+
+    import polars
 
     from duckdb.sqltypes import DuckDBPyType
 
@@ -2579,14 +2581,25 @@ class DuckDBPyRelation:
         """
         return self._submit("stream").arrow_capsule()
 
-    def pl(self, batch_size: int = _seam.DEFAULT_BATCH_SIZE, *, lazy: bool = False) -> Any:  # noqa: ANN401
-        """Execute and fetch all rows as a Polars DataFrame."""
+    @overload
+    def pl(self, batch_size: int = ..., *, lazy: Literal[False] = False) -> polars.DataFrame: ...
+
+    @overload
+    def pl(self, batch_size: int = ..., *, lazy: Literal[True]) -> polars.LazyFrame: ...
+
+    @overload
+    def pl(self, batch_size: int = ..., *, lazy: bool) -> polars.DataFrame | polars.LazyFrame: ...
+
+    def pl(
+        self, batch_size: int = _seam.DEFAULT_BATCH_SIZE, *, lazy: bool = False
+    ) -> polars.DataFrame | polars.LazyFrame:
+        """Return a Polars DataFrame, or a LazyFrame if lazy=True."""
         import polars
 
         if not lazy:
             _refuse_wide_decimals_for_polars(self.types)
             table = self._submit("arrow", int(batch_size)).arrow_table(to_polars=True)
-            return polars.from_arrow(table, rechunk=False)
+            return cast("polars.DataFrame", polars.from_arrow(table, rechunk=False))
         from duckdb.polars_io import duckdb_source
 
         # Polars needs unique names, which are the names the engine gives the relation read as a subquery, so the scan
@@ -2683,9 +2696,9 @@ class DuckDBPyRelation:
     def show(
         self,
         *,
-        max_width: int | None = None,
-        max_rows: int | None = None,
-        max_col_width: int | None = None,
+        max_width: SupportsIndex | None = None,
+        max_rows: SupportsIndex | None = None,
+        max_col_width: SupportsIndex | None = None,
         null_value: str | None = None,
         render_mode: object = None,
     ) -> None:
