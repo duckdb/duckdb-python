@@ -20,6 +20,7 @@ import struct
 import sys
 import warnings
 from collections.abc import Iterable, Mapping
+from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, cast
 
 import _duckdb
@@ -453,9 +454,12 @@ def _caller_level() -> int:
     return level
 
 
-def _warn_on_literal_names(value: object, columns: list[str]) -> None:
-    """Warn when an expression compares with a string that is also a column name, since strings are values now."""
-    if not _is_expression(value) or not columns:
+def _warn_on_literal_names(value: object, columns: Callable[[], list[str]]) -> None:
+    """Warn when an expression compares with a string that is also a column name, since strings are values now.
+
+    The columns are read only for an expression that holds such a string, so a step need not bind to be built.
+    """
+    if not _is_expression(value):
         return
     try:
         from duckdb import _expression
@@ -464,9 +468,12 @@ def _warn_on_literal_names(value: object, columns: list[str]) -> None:
     literals = getattr(_expression, "string_literals", None)
     if literals is None:
         return
-    folded = {fold_name(name) for name in columns}
-    for literal in literals(value):
-        if isinstance(literal, str) and fold_name(literal) in folded:
+    found = [literal for literal in literals(value) if isinstance(literal, str)]
+    if not found:
+        return
+    folded = {fold_name(name) for name in columns()}
+    for literal in found:
+        if fold_name(literal) in folded:
             warnings.warn(
                 f"{literal!r} is used as a string value, and it is also a column name; use col({literal!r}) for "
                 f"the column, or lit({literal!r}) to keep the value and silence this warning",
@@ -1339,8 +1346,15 @@ def _order(top: DuckDBPyRelation) -> list[DuckDBPyRelation]:
     return order
 
 
-def _tree(top: DuckDBPyRelation) -> list[DuckDBPyRelation]:
-    """Every node a relation is built from, inputs first, each once."""
+class Unknown(Enum):
+    """A schema not known yet, and how its first read binds: the whole statement, or step by step below a whole bind."""
+
+    WHOLE = auto()
+    STEP = auto()
+
+
+def _tree(top: DuckDBPyRelation, *, unknown: bool = False) -> list[DuckDBPyRelation]:
+    """Every node a relation is built from, inputs first, each once; with `unknown`, only those of unknown schema."""
     seen: set[int] = set()
     order: list[DuckDBPyRelation] = []
     stack: list[tuple[DuckDBPyRelation, bool]] = [(top, False)]
@@ -1349,7 +1363,7 @@ def _tree(top: DuckDBPyRelation) -> list[DuckDBPyRelation]:
         if expanded:
             order.append(node)
             continue
-        if id(node) in seen:
+        if id(node) in seen or (unknown and not isinstance(node._schema_or_unknown, Unknown)):
             continue
         seen.add(id(node))
         stack.append((node, True))
@@ -1408,7 +1422,7 @@ def _render(
     last = ""
     for node in order:
         text = None
-        if isinstance(node._step, Sql) and node._params is not None:
+        if _holds_params(node):
             if literals:
                 # Written in, the values would name the columns they make; the names stay those of what runs.
                 written = _literal_text(node._step.text, node._step.markers, node._params)
@@ -1547,14 +1561,61 @@ def _real(node: DuckDBPyRelation) -> Callable[[], str]:
     return lambda: _render(node, literals=True)[0]
 
 
-def _refresh(top: DuckDBPyRelation) -> None:
-    """Bind again every node whose schema predates a statement that may have changed what its names read."""
+def _ask_whole(node: DuckDBPyRelation) -> tuple[builtins.list[str], builtins.list[DuckDBPyType]]:
+    """A deferred node's columns, from one bind of the whole statement it renders, its inputs' text and all."""
+    signature = _seam.bind(node._con, _real(node)())
+    node._return_type = signature.return_type
+    return signature.names, signature.types
+
+
+def _bind_unknown(top: DuckDBPyRelation) -> tuple[builtins.list[str], builtins.list[DuckDBPyType]]:
+    """Bind a node of unknown schema, deferred or forgotten by a refresh, and return the schema.
+
+    One bind of the whole statement answers for the node alone; the deferred nodes below bind their own step when read,
+    so a printer or check reading every step of a chain from the top binds the whole statement once, not once per step.
+    A statement the binder refuses binds a step at a time from the bottom, so a wrong step raises its own error.
+    """
     version = _seam.catalog_version(top._con)
-    if top._version == version:
+    below = _tree(top, unknown=True)
+    if top._schema_or_unknown is Unknown.WHOLE and len(below) > 1:
+        try:
+            schema = _ask_whole(top)
+        except _duckdb.Error:
+            pass
+        else:
+            top._schema_or_unknown = schema
+            top._version = version
+            for node in below[:-1]:
+                node._schema_or_unknown = Unknown.STEP
+            return schema
+    for node in below:
+        for inp in node._inputs:
+            _refresh(inp)
+        schema = _ask(node)
+        node._schema_or_unknown = schema
+        node._version = version
+    return schema
+
+
+def _holds_params(node: DuckDBPyRelation) -> bool:
+    """Whether the node is a query with parameter values."""
+    return isinstance(node._step, Sql) and node._params is not None
+
+
+def _refresh(top: DuckDBPyRelation) -> None:
+    """Bind again every node whose schema predates a statement that may have changed what its names read.
+
+    Where the connection defers binds, a node of unknown schema stays as it is and any other node only forgets its
+    schema, but a query with parameter values binds again, as it is rendered with its columns while the connection may
+    be held.
+    """
+    version = _seam.catalog_version(top._con)
+    if top._version == version or isinstance(top._schema_or_unknown, Unknown):
         return
+    forget = _seam.bool_setting(top._con, "python_defer_relation_binds")
     for node in _tree(top):
-        if node._version != version:
-            node._schema = _ask(node)
+        if node._version != version and not isinstance(node._schema_or_unknown, Unknown):
+            node._schema_or_unknown = Unknown.WHOLE if forget and not _holds_params(node) else _ask(node)
             node._version = version
 
 
@@ -1586,7 +1647,7 @@ class DuckDBPyRelation:
         "_open",
         "_params",
         "_return_type",
-        "_schema",
+        "_schema_or_unknown",
         "_sides",
         "_step",
         "_table_kind",
@@ -1596,7 +1657,7 @@ class DuckDBPyRelation:
     _step: Step
     _inputs: tuple[DuckDBPyRelation, ...]
     _con: _duckdb.DuckDBPyConnection
-    _schema: tuple[builtins.list[str], builtins.list[DuckDBPyType]]
+    _schema_or_unknown: tuple[builtins.list[str], builtins.list[DuckDBPyType]] | Unknown
     _alias: str | None
     _alias_from: DuckDBPyRelation | None
     _params: builtins.list[Any] | dict[str, Any] | None
@@ -1616,6 +1677,11 @@ class DuckDBPyRelation:
         msg = "DuckDBPyRelation: No constructor defined!"
         raise TypeError(msg)
 
+    @property
+    def _schema(self) -> tuple[builtins.list[str], builtins.list[DuckDBPyType]]:
+        schema = self._schema_or_unknown
+        return _bind_unknown(self) if isinstance(schema, Unknown) else schema
+
     @classmethod
     def _make(
         cls,
@@ -1631,6 +1697,7 @@ class DuckDBPyRelation:
         schema: tuple[builtins.list[str], builtins.list[DuckDBPyType]] | None = None,
         return_type: str | None = None,
         sides: tuple[tuple[DuckDBPyRelation, bool], ...] | None = None,
+        defer: bool = False,
     ) -> DuckDBPyRelation:
         rel = object.__new__(cls)
         rel._step = step
@@ -1644,6 +1711,7 @@ class DuckDBPyRelation:
         rel._return_type = return_type or "query_result"
         rel._table_kind = None
         rel._version = _seam.catalog_version(con)
+        rel._schema_or_unknown = Unknown.WHOLE
         rel._sides = None
         if isinstance(step, Join):
             # Decided once: asked again on every read, the decisions of the joins below it would double the cost of
@@ -1653,7 +1721,8 @@ class DuckDBPyRelation:
             )
             rel._sides = _close_clashing_sides(con, step, chosen)
         rel._open = _open_for(step, inputs)
-        rel._schema = schema if schema is not None else _ask(rel)
+        if not defer:
+            rel._schema_or_unknown = schema if schema is not None else _ask(rel)
         if return_type is not None:
             # The statement the relation holds decides, not the bind of the step that reads its rows back.
             rel._return_type = return_type
@@ -1664,7 +1733,12 @@ class DuckDBPyRelation:
         step: Step,
         *others: DuckDBPyRelation,
         sides: tuple[tuple[DuckDBPyRelation, bool], ...] | None = None,
+        defer: bool = True,
     ) -> DuckDBPyRelation:
+        """A step over this relation and `others`, bound at its first read where the connection defers binds.
+
+        With `defer` false it is bound here, so a mistake in it raises at the call.
+        """
         inputs = (self, *others)
         for other in others:
             _ensure_open(other._con)
@@ -1679,7 +1753,15 @@ class DuckDBPyRelation:
         alias = step.alias if isinstance(step, Alias) else None
         if isinstance(step, Join):
             alias = f"{step.kind}_{secrets.token_hex(8)}"
-        return DuckDBPyRelation._make(self._con, step, inputs, alias=alias, alias_from=alias_from, sides=sides)
+        return DuckDBPyRelation._make(
+            self._con,
+            step,
+            inputs,
+            alias=alias,
+            alias_from=alias_from,
+            sides=sides,
+            defer=defer and _seam.bool_setting(self._con, "python_defer_relation_binds"),
+        )
 
     def _input(self, other: object) -> DuckDBPyRelation:
         """A relation to combine with this one, refused first when it belongs to another connection.
@@ -1831,7 +1913,7 @@ class DuckDBPyRelation:
 
     def filter(self, filter_expr: object) -> DuckDBPyRelation:
         """Filter the relation object by the filter in filter_expr."""
-        _warn_on_literal_names(filter_expr, self.columns)
+        _warn_on_literal_names(filter_expr, lambda: self.columns)
         return self._derive(Filter(_condition_text(self._con, filter_expr, "filter condition")))
 
     def project(self, *args: object, groups: str = "") -> DuckDBPyRelation:
@@ -1846,9 +1928,8 @@ class DuckDBPyRelation:
         if not args:
             msg = f"{verb}() needs at least one expression or column name"
             raise TypeError(msg)
-        columns = self.columns
         for arg in args:
-            _warn_on_literal_names(arg, columns)
+            _warn_on_literal_names(arg, lambda: self.columns)
         items = _items_of(self._con, args)
         if groups:
             return self._derive(Aggregate(items, _group_list(self._con, groups) or None))
@@ -1882,16 +1963,15 @@ class DuckDBPyRelation:
 
     def order(self, order_expr: object) -> DuckDBPyRelation:
         """Reorder the relation object by order_expr, which is SQL order text or an expression."""
-        _warn_on_literal_names(order_expr, self.columns)
+        _warn_on_literal_names(order_expr, lambda: self.columns)
         return self._derive(Order(_order_item(self._con, order_expr)))
 
     def sort(self, *args: object) -> DuckDBPyRelation:
         """Reorder the relation object by the provided expressions."""
         if not args:
             raise _error(_duckdb.InvalidInputException, "Please provide at least one expression to sort on")
-        columns = self.columns
         for arg in args:
-            _warn_on_literal_names(arg, columns)
+            _warn_on_literal_names(arg, lambda: self.columns)
         return self._derive(Order(", ".join(_order_item(self._con, arg) for arg in args)))
 
     def limit(self, n: int, offset: int = 0) -> DuckDBPyRelation:
@@ -1910,9 +1990,8 @@ class DuckDBPyRelation:
         if isinstance(aggr_expr, str):
             items = _select_list(self._con, aggr_expr)
         elif isinstance(aggr_expr, (list, tuple)):
-            columns = self.columns
             for item in aggr_expr:
-                _warn_on_literal_names(item, columns)
+                _warn_on_literal_names(item, lambda: self.columns)
             items = ", ".join(_select_item(self._con, item) for item in aggr_expr)
         else:
             message = f"Please provide either a string or list of Expression objects, not {type(aggr_expr)}"
@@ -1975,7 +2054,7 @@ class DuckDBPyRelation:
             )
             raise _error(_duckdb.InvalidInputException, message)
         keyword, needs_condition = _JOIN_KINDS[kind]
-        _warn_on_literal_names(condition, [*self.columns, *other.columns])
+        _warn_on_literal_names(condition, lambda: [*self.columns, *other.columns])
         on, using = _join_condition(self._con, condition, left_alias, right_alias)
         if needs_condition and on is None and not using:
             raise _error(_duckdb.InvalidInputException, f"Join type '{kind}' needs a condition")
@@ -2760,7 +2839,7 @@ class DuckDBPyRelation:
         try:
             # Outside the call's catalog entry, so a statement that binds only while the entry is there cannot
             # become a relation that reads after it is gone.
-            return self._derive(step)
+            return self._derive(step, defer=False)
         except _duckdb.Error:
             with _reading_as(self, virtual_table_name):
                 # Only a statement that binds with the entry and not without it runs here, holding its rows as a
@@ -3070,9 +3149,8 @@ class GroupedRelation:
         if not aggregates:
             msg = "agg() needs at least one aggregate"
             raise TypeError(msg)
-        columns = relation.columns
         for aggregate in aggregates:
-            _warn_on_literal_names(aggregate, columns)
+            _warn_on_literal_names(aggregate, lambda: relation.columns)
         keys = [_select_item(con, key) for key in self._keys]
         items = ", ".join([*keys, _items_of(con, aggregates)])
         groups = ", ".join(str(i) for i in range(1, len(keys) + 1)) or None

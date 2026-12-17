@@ -24,6 +24,7 @@ __all__ = [
     "SourceHandle",
     "arrow_schema",
     "bind",
+    "bool_setting",
     "catalog_version",
     "check_text",
     "collation",
@@ -133,6 +134,11 @@ def arrow_schema(con: _duckdb.DuckDBPyConnection, names: list[str], types: Seque
 def parse_type(con: _duckdb.DuckDBPyConnection, text: str) -> DuckDBPyType:
     """A type name parsed on this connection, so its own types resolve."""
     return con.sqltype(text)
+
+
+def bool_setting(con: _duckdb.DuckDBPyConnection, name: str) -> bool:
+    """A boolean setting of the connection, read from its client context without running a statement."""
+    return con._bool_setting(name)
 
 
 def catalog_version(con: _duckdb.DuckDBPyConnection) -> int:
