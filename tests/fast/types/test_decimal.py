@@ -36,7 +36,7 @@ NEGATIVE_WIDE = WIDE.copy_negate()
 TOO_WIDE = (
     r"DECIMAL type width 40 exceeds the maximum DECIMAL width of 38 \(SET max_decimal_width to allow wider decimals\)"
 )
-POLARS_REFUSAL = r"Converting DECIMAL\(48,2\) to polars is not supported"
+ENGINE_REFUSAL = r"Cannot convert DECIMAL\(48,2\) to Arrow format version 1\.0"
 # The sum of a DECIMAL(18,2) is DECIMAL(38,2), and twice it is DECIMAL(48,2).
 SUM_TWICE = "SELECT sum(p) * 2 AS x FROM prices"
 
@@ -103,16 +103,25 @@ class TestWideDecimalResults:
             prices.sql("SELECT sum(p) + sum(p) AS x FROM prices").to_arrow_table()
 
     @pytest.mark.parametrize("lazy", [False, True])
-    @pytest.mark.parametrize("version", ["1.0", "1.1"])
     @pytest.mark.parametrize(
         "query",
         [SUM_TWICE, f"SELECT [x] AS l FROM ({SUM_TWICE})", f"SELECT row(x, 1) AS r FROM ({SUM_TWICE})"],
     )
-    def test_polars_raises_above_38_digits(self, prices, query, version, lazy):
+    def test_polars_below_arrow_format_version_1_1_meets_the_engine_refusal(self, prices, query, lazy):
         pytest.importorskip("polars")
-        prices.execute(f"SET arrow_output_version = '{version}'")
-        with pytest.raises(duckdb.NotImplementedException, match=POLARS_REFUSAL):
+        prices.execute("SET arrow_output_version = '1.0'")
+        with pytest.raises(duckdb.NotImplementedException, match=ENGINE_REFUSAL):
             prices.sql(query).pl(lazy=lazy)
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("version", ["1.0", "1.1"])
+    def test_polars_takes_a_wide_decimal_cast_to_a_type_it_holds(self, prices, version, lazy):
+        pl = pytest.importorskip("polars")
+        prices.execute(f"SET arrow_output_version = '{version}'")
+        frame = prices.sql(f"SELECT x::DECIMAL(38,2) AS d, x::DOUBLE AS f FROM ({SUM_TWICE})").pl(lazy=lazy)
+        frame = frame.collect() if lazy else frame
+        assert frame.schema == pl.Schema({"d": pl.Decimal(38, 2), "f": pl.Float64})
+        assert frame.to_dicts() == [{"d": Decimal("0.90"), "f": 0.9}]
 
 
 class TestWidePythonDecimals:
