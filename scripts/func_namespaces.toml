@@ -248,6 +248,7 @@ ignore = [
   "json_group_structure",
   "json_merge_patch",
   "json_array",
+  "json_build_object",
   "json_object",
   "json_quote",
   "json_serialize_plan",
