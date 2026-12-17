@@ -116,8 +116,7 @@ class TestType:
 
     def test_string_type_collation(self):
         type = duckdb.string_type("NOCASE")
-        # collation does not show up in the string representation..
-        assert str(type) == "VARCHAR"
+        assert str(type) == "VARCHAR('NOCASE')"
 
     def test_union_type(self):
         type = duckdb.union_type([BIGINT, VARCHAR, TINYINT])

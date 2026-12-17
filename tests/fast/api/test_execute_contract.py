@@ -2,6 +2,7 @@ import contextlib
 import gc
 import importlib.metadata
 import importlib.util
+import itertools
 import re
 import subprocess
 import sys
@@ -999,6 +1000,9 @@ class TestOpenResultIsExclusive:
         con.execute("SET threads = 4")
         con.execute("CREATE TABLE t (k INTEGER)")
         converting = threading.Event()
+        # Both threads number their steps from one count, which orders them exactly; time.monotonic() on Windows can
+        # move in 16 ms steps, too coarse to place an attempt between a refusal and the end of the fetch
+        order = itertools.count()
         marks = {}
         attempts = []
         outcome = {}
@@ -1015,7 +1019,7 @@ class TestOpenResultIsExclusive:
                 assert converting.wait(10)
                 deadline = time.monotonic() + 20
                 while time.monotonic() < deadline and "done" not in marks:
-                    began = time.monotonic()
+                    began = next(order)
                     kind = attempt(lambda: con.table("t"))
                     attempts.append((began, kind))
                     # A relation admitted after the take was refused ran during the conversion; an execute then too
@@ -1043,17 +1047,20 @@ class TestOpenResultIsExclusive:
                 table = fetch_or_none()
                 if table is not None or time.monotonic() > give_up:
                     break
-            marks["done"] = time.monotonic()
+            marks["done"] = next(order)
         finally:
-            marks.setdefault("done", time.monotonic())
+            marks.setdefault("done", next(order))
             thread.join(30)
             con.close()
         assert table is not None, (len(attempts), outcome)
         assert table.num_rows == 1000000
-        refused = [t for t, k in attempts if k != "ran"]
-        assert refused, attempts[:5]
-        ran_after_take = [t for t, k in attempts if k == "ran" and t > max(refused) and t < marks["done"]]
-        assert ran_after_take, (len(attempts), max(refused), marks["done"])
+        steps = sorted([*attempts, (marks["done"], "the fetch returned")])
+        seen = [found.group() if (found := re.search(REFUSED, kind)) else kind for _, kind in steps]
+        seen_in_runs = [(kind, len(list(run))) for kind, run in itertools.groupby(seen)]
+        refused = [n for n, k in attempts if k != "ran"]
+        assert refused, seen_in_runs
+        ran_after_take = [n for n, k in attempts if k == "ran" and max(refused) < n < marks["done"]]
+        assert ran_after_take, seen_in_runs
         assert outcome == {"execute during the conversion": "ran"}, outcome
 
     @pytest.mark.timeout(60)
