@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import decimal
 import gc
+import itertools
 import threading
 import time
 import uuid
@@ -285,17 +286,18 @@ class TestStreams:
         with pytest.raises(duckdb.InvalidInputException, match=r"registered as 'bad' failed: .*no more rows for you"):
             rows(con, "SELECT sum(a) FROM bad")
 
+    @pytest.mark.timeout(60)
     @pytest.mark.parametrize("pull_under_gil", [False, True])
     def test_a_python_error_in_a_pull_on_an_engine_thread_fails_the_query(self, con, pull_under_gil):
         con.execute("SET threads = 4")
         arrow_schema = pa.schema([("a", pa.int64())])
         submitting = threading.get_ident()
-        raised_on = []
 
+        # The submitting thread runs tasks until the query ends and can pull every batch of a finite stream before
+        # an engine thread gets a CPU, so the stream never ends and only an engine thread's error ends the query.
         def batches():
-            for i in range(2000):
+            for i in itertools.count():
                 if threading.get_ident() != submitting:
-                    raised_on.append(threading.get_ident())
                     message = "no more rows for you"
                     raise ValueError(message)
                 yield pa.record_batch([pa.array([i])], schema=arrow_schema)
@@ -314,7 +316,6 @@ class TestStreams:
         con._register_arrow_source("t", scan_source(Pulled))
         with pytest.raises(duckdb.InvalidInputException, match=r"registered as 't' failed: .*no more rows for you"):
             rows(con, "SELECT sum(a) FROM t")
-        assert raised_on, "every pull ran on the submitting thread, so no engine thread raised"
         assert rows(con, "SELECT 42") == [(42,)]
         con.register("good", pa.table({"a": [1, 2, 3]}))
         assert rows(con, "SELECT sum(a) FROM good") == [(6,)]
