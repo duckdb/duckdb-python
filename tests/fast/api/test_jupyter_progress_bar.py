@@ -25,7 +25,8 @@ DEADLINE = 60
 # A slow runner can spend most of the deadline on the cells and must still get the time to exit cleanly
 SHUTDOWN_GRACE = 15
 # A kernel that crashes stops at once instead of writing a core file first, and one that the harness has to end
-# writes the stack of each of its threads to stderr, so the failing assertion shows where it was held
+# before the interpreter finalizes writes the Python stack of each of its threads to stderr, so the failing
+# assertion shows where it was held
 LAUNCH_KERNEL = (
     ["-m", "ipykernel_launcher"]
     if os.name == "nt"
