@@ -1,14 +1,16 @@
 import contextlib
+import functools
 import gc
 import importlib.metadata
 import importlib.util
-import itertools
+import operator
 import re
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+import types
 from collections.abc import Iterator
 
 import pytest
@@ -992,19 +994,21 @@ class TestOpenResultIsExclusive:
         assert waited == []
 
     @needs_pyarrow
-    def test_other_calls_run_while_a_result_is_converted_to_arrow(self):
+    @pytest.mark.timeout(60)
+    def test_other_calls_run_while_a_result_is_converted_to_arrow(self, monkeypatch):
         # The Arrow fetch holds the connection only until the rows are taken and the schema is built; the conversion
         # into pyarrow that follows holds the mutex and no claim, so a relation runs during it and an execute waits
-        # for it instead of being refused. Small batches make the conversion the long part of the fetch
+        # for it instead of being refused
+        import pyarrow
+
         con = duckdb.connect()
-        con.execute("SET threads = 4")
         con.execute("CREATE TABLE t (k INTEGER)")
+        con.execute("SELECT i FROM range(10) t(i)")
+        fetching = threading.get_ident()
         converting = threading.Event()
-        # Both threads number their steps from one count, which orders them exactly; time.monotonic() on Windows can
-        # move in 16 ms steps, too coarse to place an attempt between a refusal and the end of the fetch
-        order = itertools.count()
-        marks = {}
-        attempts = []
+        relation_returned = threading.Lock()
+        relation_returned.acquire()
+        inside = []
         outcome = {}
 
         def attempt(call):
@@ -1016,52 +1020,42 @@ class TestOpenResultIsExclusive:
 
         def second():
             try:
-                assert converting.wait(10)
-                deadline = time.monotonic() + 20
-                while time.monotonic() < deadline and "done" not in marks:
-                    began = next(order)
-                    kind = attempt(lambda: con.table("t"))
-                    attempts.append((began, kind))
-                    # A relation admitted after the take was refused ran during the conversion; an execute then too
-                    if kind == "ran" and any(k != "ran" for _, k in attempts):
-                        outcome["execute during the conversion"] = attempt(lambda: con.execute("SELECT 1"))
-                        break
+                converting.wait()
+                if not inside:
+                    return
+                outcome["relation"] = attempt(lambda: con.table("t"))
+                # Called one after the other from C, with no bytecode between them at which the GIL could change hands,
+                # so the fetch gets the GIL back only once execute has passed its busy checks and lets go of it
+                calls = (relation_returned.release, functools.partial(con.execute, "SELECT 1"))
+                outcome["execute"] = attempt(lambda: list(map(operator.call, calls)))
             except Exception as error:
                 outcome["second thread failed"] = repr(error)
 
-        def fetch_or_none():
-            try:
-                return con.to_arrow_table(200)
-            except duckdb.ResourceInUseException:
-                return None
+        import_schema = pyarrow.lib.Schema._import_from_c
 
+        # The conversion begins with this import, after the claim is released and the submitting mark is dropped
+        def import_schema_while_another_thread_calls(pointer):
+            if threading.get_ident() == fetching and not inside:
+                inside.append("converting")
+                converting.set()
+                inside.append(relation_returned.acquire(timeout=10))
+            return import_schema(pointer)
+
+        monkeypatch.setattr(
+            pyarrow.lib, "Schema", types.SimpleNamespace(_import_from_c=import_schema_while_another_thread_calls)
+        )
         thread = threading.Thread(target=second)
         thread.start()
         try:
-            con.execute("SELECT i, i::VARCHAR AS s FROM range(1000000) t(i)")
-            converting.set()
-            table = None
-            # Bounded: a fetch that lost its rows to a refusal returns None forever
-            give_up = time.monotonic() + 20
-            for _ in range(1000):
-                table = fetch_or_none()
-                if table is not None or time.monotonic() > give_up:
-                    break
-            marks["done"] = next(order)
+            table = con.to_arrow_table()
         finally:
-            marks.setdefault("done", next(order))
+            converting.set()
             thread.join(30)
             con.close()
-        assert table is not None, (len(attempts), outcome)
-        assert table.num_rows == 1000000
-        steps = sorted([*attempts, (marks["done"], "the fetch returned")])
-        seen = [found.group() if (found := re.search(REFUSED, kind)) else kind for _, kind in steps]
-        seen_in_runs = [(kind, len(list(run))) for kind, run in itertools.groupby(seen)]
-        refused = [n for n, k in attempts if k != "ran"]
-        assert refused, seen_in_runs
-        ran_after_take = [n for n, k in attempts if k == "ran" and max(refused) < n < marks["done"]]
-        assert ran_after_take, seen_in_runs
-        assert outcome == {"execute during the conversion": "ran"}, outcome
+        assert inside, "the fetch did not import its schema through pyarrow.lib.Schema, so nothing ran inside it"
+        assert inside == ["converting", True], ("the relation did not return during the conversion", outcome)
+        assert outcome == {"relation": "ran", "execute": "ran"}, outcome
+        assert table.num_rows == 10
 
     @pytest.mark.timeout(60)
     def test_progress_and_interrupt_reach_a_running_statement(self, con):
