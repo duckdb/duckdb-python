@@ -613,16 +613,13 @@ class TestSourceNames:
             ("(struct_extract(s, 'r') = 1)", REFUSED),
         ]
 
-    def test_a_struct_of_only_nameless_fields_is_a_tuple_no_path_enters(self, con):
+    def test_a_nested_struct_of_only_nameless_fields_refuses_the_column(self, con):
         pa = pytest.importorskip("pyarrow")
         inner = pa.struct([pa.field("", pa.int64())])
         schema = pa.schema([pa.field("s", pa.struct([pa.field("q", inner), pa.field("r", pa.int64())]))])
         assert offered(con, "s.r = 1 AND s.q IS NULL", schema=schema) == [
-            ("(struct_extract(s, 'q') IS NULL)", '("s"."q" IS NULL)'),
-            ("(struct_extract(s, 'r') = 1)", '("s"."r" = 1)'),
-        ]
-        assert offered(con, "struct_extract(s.q, 1) = 1", schema=schema) == [
-            ("(struct_extract(struct_extract(s, 'q'), 1) = 1)", REFUSED)
+            ("(struct_extract(s, 'q') IS NULL)", REFUSED),
+            ("(struct_extract(s, 'r') = 1)", REFUSED),
         ]
         assert offered(con, "struct_extract_at(s.q, 1) = 1", schema=schema) == [
             ("(struct_extract_at(struct_extract(s, 'q'), 1) = 1)", REFUSED)

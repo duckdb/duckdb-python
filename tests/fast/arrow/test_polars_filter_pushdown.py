@@ -589,11 +589,13 @@ class TestJoinFilterPushdown:
 class TestUnsupportedTypes:
     """``UHUGEINT`` filters must not crash.
 
-    The filter is applied above the scan instead of being pushed down.
+    The filter is applied above the scan instead of being pushed down. polars reads a ``UHUGEINT`` only as Arrow format
+    version 1.0 exports it, a Decimal(38, 0).
     """
 
     def test_uhugeint_single_filter(self, factory):
         con = duckdb.connect()
+        con.execute("SET arrow_output_version = '1.0'")
         con.execute(
             "CREATE TABLE t AS SELECT i::INTEGER a, i::VARCHAR b, i::UHUGEINT c, i::INTEGER d FROM range(5) tbl(i)"
         )
@@ -602,6 +604,7 @@ class TestUnsupportedTypes:
 
     def test_uhugeint_mixed_with_supported(self, factory):
         con = duckdb.connect()
+        con.execute("SET arrow_output_version = '1.0'")
         con.execute(
             "CREATE TABLE t AS SELECT i::INTEGER a, i::VARCHAR b, i::UHUGEINT c, i::INTEGER d FROM range(5) tbl(i)"
         )
