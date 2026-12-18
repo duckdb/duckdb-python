@@ -545,9 +545,10 @@ repair-wheel-command = [
 
 [tool.cibuildwheel.macos]
 build-frontend = { name = "build[uv]", args = ["--env-dir", "/tmp/duckdb-build-env"] }
+# No ccache install here: Homebrew builds it from source on Intel macOS, and CI installs ccache's release binary in
+# .github/actions/ccache-action before cibuildwheel runs.
 before-build = [
   'rm -rf /tmp/duckdb-build-env',
-  'brew install ccache',
 ]
 # nanobind uses C++17 aligned new/delete (std::align_val_t), which the runtime only provides on macOS 10.13+.
 # cp311's framework defaults to a 10.9 deployment target (used for the x86_64 slice of x86_64/universal2

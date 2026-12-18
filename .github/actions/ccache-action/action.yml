@@ -13,7 +13,7 @@ runs:
   using: "composite"
   steps:
      - name: Setup Ccache
-       uses: hendrikmuhs/ccache-action@main
+       uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
        with:
          key: ${{ inputs.key || github.job }}
          # Only protected branches write, which in this repository are main and the release branches. Pull
@@ -30,3 +30,6 @@ runs:
          # Evicts all cache files that were not touched during the job run.
          # Removing cache files from previous runs avoids creating huge caches.
          evict-old-files: 'job'
+         # Without a bottle Homebrew compiles ccache's dependencies, llvm and rust among them, and Intel macOS has had
+         # no new bottles since September 2026; macOS takes the release binary the action checks against a pinned hash.
+         install: ${{ runner.os == 'macOS' && 'binary' || 'detect' }}
