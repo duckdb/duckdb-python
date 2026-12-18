@@ -1115,11 +1115,19 @@ class TestTemporalAndBinaryTypes:
             rows(con, "SELECT ms FROM far")
 
     @pytest.mark.parametrize("unit", ["s", "ms"])
-    @pytest.mark.parametrize("target", ["VARCHAR", "TIMESTAMPTZ"])
-    @pytest.mark.xfail(
-        strict=True,
-        raises=duckdb.InternalException,
-        reason="the engine's cast of a coarse timestamp beyond microseconds throws an internal error",
+    @pytest.mark.parametrize(
+        "target",
+        [
+            pytest.param(
+                "VARCHAR",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    raises=duckdb.InternalException,
+                    reason="the engine's cast of a coarse timestamp beyond microseconds throws an internal error",
+                ),
+            ),
+            "TIMESTAMPTZ",
+        ],
     )
     def test_a_coarse_timestamp_beyond_microseconds_try_casts_to_null(self, con, unit, target):
         con.register("far", pa.table({"t": pa.array([2**62], pa.timestamp(unit))}))

@@ -265,6 +265,16 @@ class TestType:
         assert DuckDBPyType("INTEGER[2][3]").children == [("child", DuckDBPyType("INTEGER[2]")), ("size", 3)]
         assert DuckDBPyType("ENUM('a', 'b', 'c')").children == [("values", ["a", "b", "c"])]
 
+    def test_the_members_of_a_tuple_have_empty_names(self):
+        integer, text = DuckDBPyType("INTEGER"), DuckDBPyType("VARCHAR")
+        assert DuckDBPyType("STRUCT(a INTEGER, b VARCHAR)").children == [("a", integer), ("b", text)]
+        assert DuckDBPyType("TUPLE(INTEGER, VARCHAR)").children == [("", integer), ("", text)]
+        tuple_type, struct_type = duckdb.sql("SELECT (1, 'x') AS t, {'': 1} AS s").types
+        assert (tuple_type.id, struct_type.id) == ("tuple", "struct")
+        assert tuple_type.children == [("", integer), ("", text)]
+        assert struct_type.children == [("", integer)]
+        assert DuckDBPyType("TUPLE(INTEGER, VARCHAR)[]").children[0][1].children == [("", integer), ("", text)]
+
 
 CONSTRUCTED = []
 

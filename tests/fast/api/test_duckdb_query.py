@@ -196,6 +196,26 @@ class TestDuckDBQuery:
         with pytest.raises(duckdb.InvalidInputException, match="Can't convert tuple to a Value of type VARCHAR"):
             result = con.execute("select $1", [Value((21, 42), str)])
 
+    def test_conversion_from_tuple_to_a_tuple_type(self):
+        con = duckdb.connect()
+        pair = con.type("TUPLE(INTEGER, VARCHAR)")
+        assert con.execute("SELECT $1, typeof($1)", [Value((21, "a"), pair)]).fetchall() == [
+            ((21, "a"), "TUPLE(INTEGER, VARCHAR)")
+        ]
+        assert con.execute("SELECT $1", [Value((None, None), pair)]).fetchall() == [((None, None),)]
+        nested = "TUPLE(TUPLE(INTEGER, VARCHAR), STRUCT(t TUPLE(INTEGER, VARCHAR)))[]"
+        value = Value([((1, "x"), {"t": (2, "y")}), None], con.type(nested))
+        assert con.execute("SELECT $1, typeof($1)", [value]).fetchall() == [
+            ([((1, "x"), {"t": (2, "y")}), None], nested)
+        ]
+        expression = duckdb.ConstantExpression(Value((21, "a"), pair))
+        assert con.sql("SELECT 1").select(expression).fetchall() == [((21, "a"),)]
+        with pytest.raises(
+            duckdb.InvalidInputException,
+            match="Tried to create a STRUCT value from a tuple containing 3 elements, but the STRUCT consists of 2",
+        ):
+            con.execute("SELECT $1", [Value((21, "a", True), pair)])
+
     def test_column_name_behavior(self, duckdb_cursor):
         _ = pytest.importorskip("pandas")
 

@@ -934,9 +934,9 @@ class JsonExpr(StrExpr):
         """The `json_merge_patch_diff` function. Arguments: new. SQL: `json_merge_patch_diff`."""
         return JsonExpr(self._call("json_merge_patch_diff", *args))
 
-    def normalize(self, *args: ValueOrExpr) -> StrExpr:
+    def normalize(self, *args: ValueOrExpr) -> JsonExpr:
         """The document minified, with object keys sorted. SQL: `json_normalize`."""
-        return StrExpr(self._call("json_normalize", *args))
+        return JsonExpr(self._call("json_normalize", *args))
 
     def parse(self, *args: ValueOrExpr) -> JsonExpr:
         """The text parsed as a JSON document, minified. SQL: `json`."""

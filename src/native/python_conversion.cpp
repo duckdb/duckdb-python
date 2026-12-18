@@ -288,12 +288,12 @@ Value TransformDictionaryToStruct(optional_ptr<ClientContext> context, const PyD
 	child_list_t<Value> struct_values;
 	if (!shape_only && StructType::IsUnnamed(target_type)) {
 		// A TUPLE has no member names, so its members take the dict's values in dict order.
+		vector<Value> tuple_values;
 		for (idx_t i = 0; i < dict.len; i++) {
-			auto val = TransformPythonValue(context, dict.values.attr("__getitem__")(i),
-			                                StructType::GetChildType(target_type, i), nan_as_null);
-			struct_values.emplace_back(make_pair(StructType::GetChildName(target_type, i), std::move(val)));
+			tuple_values.push_back(TransformPythonValue(context, dict.values.attr("__getitem__")(i),
+			                                            StructType::GetChildType(target_type, i), nan_as_null));
 		}
-		return Value::STRUCT(std::move(struct_values));
+		return Value::TUPLE(std::move(tuple_values));
 	}
 
 	auto struct_keys = TransformStructKeys(dict.keys, dict.len);
@@ -601,16 +601,19 @@ Value TransformTupleToStruct(optional_ptr<ClientContext> context, nb::handle ele
 		                            "STRUCT consists of %d children",
 		                            size, child_count);
 	}
+	vector<Value> values;
+	for (idx_t i = 0; i < child_count; i++) {
+		auto element = nb::handle(tuple[i]);
+		values.push_back(TransformPythonValue(context, element, child_types[i].second, nan_as_null));
+	}
+	if (StructType::IsUnnamed(target_type)) {
+		return Value::TUPLE(std::move(values));
+	}
 	child_list_t<Value> children;
 	for (idx_t i = 0; i < child_count; i++) {
-		auto &type = child_types[i].second;
-		auto &name = StructType::GetChildName(target_type, i);
-		auto element = nb::handle(tuple[i]);
-		auto converted_value = TransformPythonValue(context, element, type, nan_as_null);
-		children.emplace_back(make_pair(name, std::move(converted_value)));
+		children.emplace_back(StructType::GetChildName(target_type, i), std::move(values[i]));
 	}
-	auto result = Value::STRUCT(std::move(children));
-	return result;
+	return Value::STRUCT(std::move(children));
 }
 
 // Tries to convert a Python integer that overflows int64/uint64 into a HUGEINT or UHUGEINT Value

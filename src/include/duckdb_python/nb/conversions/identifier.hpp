@@ -21,10 +21,10 @@ struct type_caster<duckdb::Identifier> {
 		return true;
 	}
 
-	// Identifier -> Python str
+	// Identifier -> Python str; an unset one, such as the name of a TUPLE member, is the empty string, because
+	// GetIdentifierName throws for it and an exception here ends the process.
 	static handle from_cpp(const duckdb::Identifier &id, rv_policy, cleanup_list *) noexcept {
-		auto &str_value = id.GetIdentifierName();
-		return PyUnicode_FromStringAndSize(str_value.data(), (Py_ssize_t)str_value.size());
+		return PyUnicode_FromStringAndSize(id.c_str(), (Py_ssize_t)id.size());
 	}
 };
 } // namespace detail
