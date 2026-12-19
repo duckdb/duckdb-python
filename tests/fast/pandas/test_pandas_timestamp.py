@@ -24,6 +24,20 @@ def test_run_pandas_with_tz(timezone):
     assert duck_df["timestamp"][0] == df["timestamp"][0]
 
 
+@pytest.mark.parametrize("timezone", ["UTC", "Asia/Kathmandu"])
+def test_timezone_aware_nanosecond_timestamps(duckdb_cursor, timezone):
+    timestamps = pandas.to_datetime([-1, 100, 900, None], unit="ns", utc=True).tz_convert(timezone)
+    frame = pandas.DataFrame({"ts": timestamps})
+    duckdb_cursor.execute(f"SET TimeZone = '{timezone}'")
+    duckdb_cursor.register("timestamps", frame)
+
+    rows = duckdb_cursor.execute("SELECT typeof(ts), epoch_ns(ts) FROM timestamps ORDER BY ts NULLS LAST").fetchall()
+
+    assert rows == [("TIMESTAMPTZ_NS", -1), ("TIMESTAMPTZ_NS", 100), ("TIMESTAMPTZ_NS", 900), ("TIMESTAMPTZ_NS", None)]
+    result = duckdb_cursor.sql("SELECT ts FROM timestamps ORDER BY ts NULLS LAST").df()
+    pandas.testing.assert_frame_equal(result, frame)
+
+
 def test_timestamp_conversion(duckdb_cursor):
     tzinfo = pandas.Timestamp("2024-01-01 00:00:00+0100", tz="Europe/Copenhagen").tzinfo
     ts_df = pandas.DataFrame(  # noqa: F841
