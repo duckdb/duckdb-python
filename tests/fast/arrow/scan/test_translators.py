@@ -504,6 +504,15 @@ class TestArrowTemporal:
         assert arrow_ids(table, isin("c", type_text, moments[0])) == [0]
         assert arrow_ids(table, negate(isin("c", type_text, moments[0]))) == [1]
 
+    def test_naive_nanosecond_timestamps(self):
+        # Constants are exact nanosecond counts, so a sub-microsecond step between rows is kept.
+        counts = [BASE * 1_000_000_000, BASE * 1_000_000_000 + 1, None]
+        table = arrow_table(counts, pa.timestamp("ns"))
+        assert arrow_ids(table, cmp(">", "c", counts[0], "TIMESTAMP_NS")) == [1]
+        assert arrow_ids(table, cmp("=", "c", counts[1], "TIMESTAMP_NS")) == [1]
+        assert arrow_ids(table, isin("c", "TIMESTAMP_NS", counts[0])) == [0]
+        assert arrow_ids(table, negate(isin("c", "TIMESTAMP_NS", counts[0]))) == [1]
+
     @pytest.mark.parametrize(
         ("kind", "constant"),
         [
@@ -806,7 +815,6 @@ class TestArrowSchemaGate:
 
 NULLNESS_ONLY_ARROW = [
     pytest.param(pa.array([1, None], pa.time64("ns")), id="nanosecond-time"),
-    pytest.param(pa.array([1, None], pa.timestamp("ns")), id="nanosecond-timestamp"),
     pytest.param(pa.array([1, None], pa.timestamp("ns", tz="UTC")), id="nanosecond-zoned"),
     pytest.param(pa.array([D("1.5"), None], pa.decimal32(5, 1)), id="decimal32"),
     pytest.param(pa.array([D("1.5"), None], pa.decimal64(12, 1)), id="decimal64"),

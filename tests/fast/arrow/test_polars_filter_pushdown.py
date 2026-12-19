@@ -471,6 +471,19 @@ class TestTemporalCastPushdown:
         ).fetchall() == [(datetime.datetime(2024, 1, 2),), (datetime.datetime(2024, 1, 2, 12),)]
 
 
+def test_nanosecond_timestamp_filter_is_pushed_into_a_lazyframe(duckdb_cursor):
+    # Constants one nanosecond apart, which a microsecond constant would merge.
+    counts = [0, 1, 2, 1_500, 3_000, None]
+    duckdb_cursor.register("arrow_table", pl.from_arrow(pa.table({"t": pa.array(counts, pa.timestamp("ns"))})).lazy())
+    query = "SELECT epoch_ns(t) FROM arrow_table WHERE t > TIMESTAMP_NS '1970-01-01 00:00:00.000000001' ORDER BY 1"
+    _assert_pushed(duckdb_cursor, query)
+    assert duckdb_cursor.execute(query).fetchall() == [(2,), (1_500,), (3_000,)]
+    rows = duckdb_cursor.execute(
+        "SELECT epoch_ns(t) FROM arrow_table WHERE t IN (TIMESTAMP_NS '1970-01-01 00:00:00.000000002') ORDER BY 1"
+    ).fetchall()
+    assert rows == [(2,)]
+
+
 # ===========================================================================
 # 8. IS DISTINCT FROM NULL inside OR
 # ===========================================================================

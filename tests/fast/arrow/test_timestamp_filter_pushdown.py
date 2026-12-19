@@ -279,8 +279,8 @@ def test_every_arrow_input(con, unit, zone, factory):
     register_fresh_input()
     native_count = _assert_matches_native(con, predicate)
     register_fresh_input()
-    # One nanosecond past noon has no exact Python datetime, so no source is offered that constant.
-    if factory in ACCEPTING_INPUTS and unit != "ns":
+    # A naive nanosecond constant is offered as its exact count; DuckDB has no zoned nanosecond type to offer.
+    if factory in ACCEPTING_INPUTS and not (unit == "ns" and zone is not None):
         _assert_pushed(con, predicate, native_count)
     else:
         _assert_kept_above(con, predicate, native_count)

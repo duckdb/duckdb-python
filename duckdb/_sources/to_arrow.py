@@ -41,7 +41,7 @@ _INTEGERS = {
     "uint64": "UBIGINT",
 }
 
-_NAIVE_TIMESTAMPS = {"s": "TIMESTAMP_S", "ms": "TIMESTAMP_MS", "us": "TIMESTAMP"}
+_NAIVE_TIMESTAMPS = {"s": "TIMESTAMP_S", "ms": "TIMESTAMP_MS", "us": "TIMESTAMP", "ns": "TIMESTAMP_NS"}
 
 _UNITS = {name: unit for unit, name in _NAIVE_TIMESTAMPS.items()}
 
@@ -229,7 +229,7 @@ def _scalar(constant: Lit, kind: pa.DataType) -> pa.Scalar:
             own = pa.time64("us")
         case "TIMESTAMP WITH TIME ZONE":
             own = pa.timestamp("us", tz=kind.tz)
-        case "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP":
+        case "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP" | "TIMESTAMP_NS":
             own = pa.timestamp(_UNITS[constant.type])
         case _:
             # The integer and decimal types match the column's Arrow type one to one.

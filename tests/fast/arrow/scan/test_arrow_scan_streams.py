@@ -1381,6 +1381,7 @@ class TestFilters:
             "clock": (datetime.time(4, 0), "TIME"),
             "coarse": (datetime.datetime(2024, 5, 6, 7, 8, 9, 123000), "TIMESTAMP_MS"),
             "zoned": (int(midnight.timestamp()) * 1_000_000, "TIMESTAMP WITH TIME ZONE"),
+            "fine": (int(midnight.timestamp()) * 1_000_000_000, "TIMESTAMP_NS"),
         }
         source.offered.clear()
         assert rows(con, "SELECT count(*) FROM t WHERE zoned > TIMESTAMPTZ '2024-05-06 00:00:00+00'") == [(2,)]
