@@ -109,6 +109,7 @@ class TestWideDecimalResults:
     )
     def test_polars_below_arrow_format_version_1_1_meets_the_engine_refusal(self, prices, query, lazy):
         pytest.importorskip("polars")
+        pytest.importorskip("pyarrow")
         prices.execute("SET arrow_output_version = '1.0'")
         with pytest.raises(duckdb.NotImplementedException, match=ENGINE_REFUSAL):
             prices.sql(query).pl(lazy=lazy)
@@ -117,6 +118,7 @@ class TestWideDecimalResults:
     @pytest.mark.parametrize("version", ["1.0", "1.1"])
     def test_polars_takes_a_wide_decimal_cast_to_a_type_it_holds(self, prices, version, lazy):
         pl = pytest.importorskip("polars")
+        pytest.importorskip("pyarrow")
         prices.execute(f"SET arrow_output_version = '{version}'")
         frame = prices.sql(f"SELECT x::DECIMAL(38,2) AS d, x::DOUBLE AS f FROM ({SUM_TWICE})").pl(lazy=lazy)
         frame = frame.collect() if lazy else frame
