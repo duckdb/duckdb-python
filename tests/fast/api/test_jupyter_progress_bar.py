@@ -24,13 +24,16 @@ FAILING_QUERY = (
 DEADLINE = 60
 # A slow runner can spend most of the deadline on the cells and must still get the time to exit cleanly
 SHUTDOWN_GRACE = 15
-# A kernel that crashes stops at once instead of writing a core file first
+# A kernel that crashes stops at once instead of writing a core file first, and one that the harness has to end
+# before the interpreter finalizes writes the Python stack of each of its threads to stderr, so the failing
+# assertion shows where it was held
 LAUNCH_KERNEL = (
     ["-m", "ipykernel_launcher"]
     if os.name == "nt"
     else [
         "-c",
-        "import resource; resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
+        "import faulthandler, resource, signal; resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
+        "faulthandler.register(signal.SIGTERM, all_threads=True, chain=True); "
         "from ipykernel import kernelapp; kernelapp.launch_new_instance()",
     ]
 )
