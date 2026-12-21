@@ -1014,7 +1014,7 @@ class TestOpenResultIsExclusive:
                 thread.join(10)
             con.close()
         assert failures == []
-        assert waited == []
+        assert waited == [], f"held statement {waited[0]} ended before the main thread allowed it: a call waited for it"
 
     @needs_pyarrow
     @pytest.mark.timeout(60)
