@@ -321,7 +321,7 @@ void DuckDBPyResult::ConvertDateTimeTypes(PandasDataFrame &df, bool date_as_obje
 
 	auto &types = GetTypes();
 	for (idx_t i = 0; i < types.size(); i++) {
-		if (types[i] == LogicalType::TIMESTAMP_TZ) {
+		if (types[i] == LogicalType::TIMESTAMP_TZ || types[i] == LogicalType::TIMESTAMP_TZ_NS) {
 			// first localize to UTC then convert to timezone_config
 			auto utc_local = df[names[i].c_str()].attr("dt").attr("tz_localize")("UTC");
 			auto new_value = utc_local.attr("dt").attr("tz_convert")(GetClientProperties().time_zone);
