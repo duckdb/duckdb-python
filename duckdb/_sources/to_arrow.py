@@ -9,7 +9,7 @@ the column equals it.
 from __future__ import annotations
 
 import operator
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from duckdb._sources.nodes import Binary, Col, In, Lit, Postfix, Unary, Untranslatable, exact_value
 
@@ -91,24 +91,69 @@ def _translate(node: Node, schema: pa.Schema) -> pc.Expression:
     raise Untranslatable(node)
 
 
+class _Leaf(NamedTuple):
+    parts: tuple[str, ...]
+    nan_satisfies: bool
+
+
+def _nan_satisfies_leaf(node: Node, *, negated: bool) -> _Leaf | None:
+    """Whether a NaN in the column of a predicate leaf makes it true, or None for a node that is not a leaf."""
+    match node:
+        case Binary(op=op, left=Col(parts=parts)):
+            if op in (">", ">=", "!="):
+                return _Leaf(parts, not negated)
+            if op in ("=", "<", "<="):
+                return _Leaf(parts, negated)
+            return _Leaf(parts, True)
+        case In(operand=Col(parts=parts)) | Postfix(op="IS NULL", operand=Col(parts=parts)):
+            return _Leaf(parts, negated)
+        case Postfix(op="IS NOT NULL", operand=Col(parts=parts)):
+            return _Leaf(parts, not negated)
+    return None
+
+
 def nan_may_satisfy(node: Node, schema: pa.Schema) -> bool:
-    """Whether a NaN in a floating point column could make `node` true, as > and >= do and anything under NOT may."""
+    """Whether a NaN in some floating point column could make `node` true.
+
+    Each node is evaluated per float column, with NOT pushed down by De Morgan: a leaf on that column says whether
+    NaN satisfies it, and a leaf on any other column or a node of unknown shape may be true. Only a column with at
+    least one leaf NaN satisfies is checked, so `x IS NOT NULL` alone, which pyarrow's is_valid() evaluates as
+    DuckDB does, is accepted while `x >= 0.0 AND x IS NOT NULL` is not.
+    """
     import pyarrow as pa
 
-    pending: list[tuple[Node, bool]] = [(node, False)]
-    while pending:
-        current, negated = pending.pop()
+    nan_satisfying_cols: set[tuple[str, ...]] = set()
+    # Post-order value stack: per evaluated subtree, the float columns a NaN in cannot make it true; any other column
+    # may. A Binary parent consumes its children's sets, AND by union and OR by intersection, merging the smaller into
+    # the larger to stay linear.
+    refuted: list[set[tuple[str, ...]]] = []
+    # Post-order frames: (node, negated, children_evaluated)
+    stack: list[tuple[Node, bool, bool]] = [(node, False, False)]
+    while stack:
+        current, negated, children_evaluated = stack.pop()
+        if children_evaluated:
+            if isinstance(current, Binary):
+                small, large = sorted((refuted.pop(), refuted.pop()), key=len)
+                if (current.op == "AND") != negated:
+                    large |= small
+                else:
+                    large &= small
+                refuted.append(large)
+            continue
         match current:
             case Binary(op="AND" | "OR", left=left, right=right):
-                pending.extend(((left, negated), (right, negated)))
+                stack.extend(((current, negated, True), (right, negated, False), (left, negated, False)))
             case Unary(op="NOT", operand=operand):
-                pending.append((operand, True))
-            case Binary(left=Col(parts=parts)) | In(operand=Col(parts=parts)) | Postfix(operand=Col(parts=parts)) if (
-                pa.types.is_floating(_resolve(schema, parts)[1])
-            ):
-                if negated or (isinstance(current, Binary) and current.op in (">", ">=", "!=")):
-                    return True
-    return False
+                stack.append((operand, not negated, False))
+            case _:
+                leaf = _nan_satisfies_leaf(current, negated=negated)
+                if leaf is None or not pa.types.is_floating(_resolve(schema, leaf.parts)[1]):
+                    refuted.append(set())
+                    continue
+                refuted.append(set() if leaf.nan_satisfies else {leaf.parts})
+                if leaf.nan_satisfies and not (isinstance(current, Postfix) and current.op == "IS NOT NULL"):
+                    nan_satisfying_cols.add(leaf.parts)
+    return not nan_satisfying_cols <= refuted[0]
 
 
 def _refuse_unfilterable(schema: pa.Schema) -> None:
