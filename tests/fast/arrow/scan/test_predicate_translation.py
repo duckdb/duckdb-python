@@ -317,7 +317,12 @@ REFUSALS = [
     ),
     p("t = TIME '24:00:00'", ("(t = '24:00:00'::TIME)", REFUSED), id="time-24"),
     p("tn < '04:00:00'::TIME_NS", ("(tn < '04:00:00'::TIME_NS)", REFUSED), id="nanosecond-time"),
-    p("tns > TIMESTAMP '2024-05-06'", ("(tns > '2024-05-06 00:00:00'::TIMESTAMP_NS)", REFUSED), id="nanosecond-ts"),
+    p(
+        "tns > TIMESTAMP '2024-05-06'",
+        ("(tns > '2024-05-06 00:00:00'::TIMESTAMP_NS)", "(\"tns\" > TIMESTAMP_NS '2024-05-06 00:00:00')"),
+        id="nanosecond-ts",
+    ),
+    p("tns = TIMESTAMP_NS 'infinity'", ("(tns = 'infinity'::TIMESTAMP_NS)", REFUSED), id="infinite-nanosecond-ts"),
     p(
         "tzns > '2024-05-06'::TIMESTAMPTZ_NS",
         ("(tzns > '2024-05-06 00:00:00+00'::TIMESTAMPTZ_NS)", REFUSED),
@@ -391,6 +396,18 @@ GATE = [
         id="timestamp-s",
     ),
     pytest.param(
+        "tns = '2024-05-06 07:08:09.123456789'::TIMESTAMP_NS",
+        1714979289123456789,
+        "TIMESTAMP_NS",
+        id="timestamp-ns-as-nanoseconds",
+    ),
+    pytest.param(
+        "tns < '1969-12-31 23:59:59.999999999'::TIMESTAMP_NS",
+        -1,
+        "TIMESTAMP_NS",
+        id="timestamp-ns-before-1970",
+    ),
+    pytest.param(
         "tz > TIMESTAMPTZ '2024-05-06 00:00:00+00'",
         1714953600000000,
         "TIMESTAMP WITH TIME ZONE",
@@ -425,6 +442,8 @@ def test_a_constant_renders_as_sql_that_reads_back_as_the_same_value(con, predic
     constant = literal(only_node(con, predicate))
     if type_text == "TIMESTAMP WITH TIME ZONE":
         [(read,)] = con.sql(f"SELECT epoch_us(CAST({constant.fragment()} AS TIMESTAMPTZ))").fetchall()
+    elif type_text == "TIMESTAMP_NS":
+        [(read,)] = con.sql(f"SELECT epoch_ns(CAST({constant.fragment()} AS TIMESTAMP_NS))").fetchall()
     else:
         [(read,)] = con.sql(f"SELECT CAST({constant.fragment()} AS {type_text})").fetchall()
     assert read == value
@@ -550,8 +569,9 @@ class TestPortedFromNeoFilters:
             "clock": datetime.time(4, 0),
             "coarse": datetime.datetime(2024, 5, 6, 7, 8, 9, 123000),
             "zoned": 1714953600000000,
+            "fine": 1714953600000000000,
         }
-        assert sum(node is None for _, node in entries) == 2
+        assert sum(node is None for _, node in entries) == 1
 
     def test_an_infinite_date_is_never_offered(self, con):
         columns = {"d": "DATE", "ts": "TIMESTAMP"}

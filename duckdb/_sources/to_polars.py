@@ -121,7 +121,7 @@ def _engine_type(kind: Any) -> str | None:  # noqa: ANN401
     if kind == pl.Date:
         return "DATE"
     if isinstance(kind, pl.Datetime) and kind.time_zone is None:
-        return _NAIVE_TIMESTAMPS.get(kind.time_unit)
+        return "TIMESTAMP_NS" if kind.time_unit == "ns" else _NAIVE_TIMESTAMPS.get(kind.time_unit)
     if isinstance(kind, pl.Datetime) and kind.time_unit in _NAIVE_TIMESTAMPS:
         return "TIMESTAMP WITH TIME ZONE"
     if isinstance(kind, pl.Decimal):
@@ -161,6 +161,8 @@ def _literal(constant: Lit, kind: Any) -> pl.Expr:  # noqa: ANN401
         raise Untranslatable(constant)
     if constant.type == "TIMESTAMP WITH TIME ZONE":
         return pl.lit(constant.value, dtype=pl.Int64).cast(pl.Datetime("us", kind.time_zone))
+    if constant.type == "TIMESTAMP_NS":
+        return pl.lit(constant.value, dtype=pl.Int64).cast(pl.Datetime("ns"))
     return pl.lit(constant.value, dtype=_own_dtype(constant.type, kind))
 
 

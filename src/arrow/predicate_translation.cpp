@@ -424,6 +424,14 @@ private:
 			Time::Convert(time, hour, minute, second, micros);
 			return nb::module_::import_("datetime").attr("datetime")(year, month, day, hour, minute, second, micros);
 		}
+		case LogicalTypeId::TIMESTAMP_NS: {
+			// A datetime holds only microseconds, so the instant goes as its exact count of nanoseconds.
+			auto stored = value.GetValueUnsafe<timestamp_t>();
+			if (!Value::IsFinite(stored)) {
+				throw PredicateRefused();
+			}
+			return nb::int_(stored.value);
+		}
 		default:
 			throw PredicateRefused();
 		}

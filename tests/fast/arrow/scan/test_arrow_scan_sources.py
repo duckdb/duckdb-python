@@ -535,6 +535,7 @@ PUSHED = [
     "st.x IS NULL",
     "raw = '5'::BLOB",
     "raw > '5'::BLOB",
+    "ts_ns >= TIMESTAMP '2021-01-01 00:00:00'",
 ]
 
 KEPT = [
@@ -542,7 +543,6 @@ KEPT = [
     "s = n",
     "n IN (1, NULL)",
     "flag",
-    "ts_ns >= TIMESTAMP '2021-01-01 00:00:00'",
     "f = 'nan'::DOUBLE",
     "d >= DATE 'infinity'",
     "d = DATE '-infinity'",
