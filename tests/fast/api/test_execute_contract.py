@@ -945,16 +945,32 @@ class TestOpenResultIsExclusive:
         assert refused == 0, (ran, refused)
         assert ran > 0
 
+    @pytest.mark.timeout(60)
     def test_a_submitting_call_beside_a_reader_is_refused_at_once(self):
         # A reader holding the mutex puts two submitting calls in line for it; the refusal of the second is decided
         # when it arrives, so it never waits for the first one's statement and is then refused
         con = duckdb.connect()
         con.execute("SET threads = 4")
-        # The held statement lasts well over any scheduling stall, so only a wait for it crosses the bound below
-        con.create_function("hold", lambda x: time.sleep(0.3) or x, [BIGINT], BIGINT)
+        begun, ended, allowed = [0], [0], [0]
+        held_state = threading.Condition()
         stop = threading.Event()
         waited = []
         failures = []
+
+        # A held statement lasts until the main thread allows its end between calls, so it outlasts any call that does
+        # not wait for it; one that runs out this wait was waited for, and stops the other threads so that the waiting
+        # call returns
+        def hold(x):
+            with held_state:
+                begun[0] += 1
+                number = begun[0]
+                held_state.notify_all()
+                if not held_state.wait_for(lambda: allowed[0] >= number or stop.is_set(), timeout=10):
+                    stop.set()
+            ended[0] += 1
+            return x
+
+        con.create_function("hold", hold, [BIGINT], BIGINT)
 
         def until_stopped(call):
             try:
@@ -970,28 +986,35 @@ class TestOpenResultIsExclusive:
         def run_held_statements():
             until_stopped(lambda: con.execute("SELECT hold(i) FROM range(1) t(i)"))
 
-        def execute_once():
-            began = time.monotonic()
-            with contextlib.suppress(duckdb.ResourceInUseException):
-                con.execute("SELECT 7")
-            return time.monotonic() - began
-
         threads = [threading.Thread(target=read_until_stopped), threading.Thread(target=run_held_statements)]
         for thread in threads:
             thread.start()
-        deadline = time.monotonic() + 4
         try:
-            while time.monotonic() < deadline:
-                took = execute_once()
-                if took > 0.15:
-                    waited.append(took)
+            while allowed[0] < 100 and not waited:
+                begun_on_arrival = begun[0]
+                ran = False
+                with contextlib.suppress(duckdb.ResourceInUseException):
+                    con.execute("SELECT 7")
+                    ran = True
+                if ended[0] > allowed[0]:
+                    waited.append(ended[0])
+                if begun_on_arrival > allowed[0]:
+                    with held_state:
+                        allowed[0] = begun_on_arrival
+                        held_state.notify_all()
+                elif ran:
+                    # Calls that run back to back here keep the other submitting thread refused, so it gets a turn
+                    with held_state:
+                        held_state.wait_for(lambda: begun[0] > allowed[0] or stop.is_set(), timeout=10)
         finally:
             stop.set()
+            with held_state:
+                held_state.notify_all()
             for thread in threads:
                 thread.join(10)
             con.close()
         assert failures == []
-        assert waited == []
+        assert waited == [], f"held statement {waited[0]} ended before the main thread allowed it: a call waited for it"
 
     @needs_pyarrow
     @pytest.mark.timeout(60)
