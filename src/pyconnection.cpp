@@ -1679,6 +1679,40 @@ void InstantiateNewInstance(DuckDB &db) {
 	RegisterPythonArrowScan(db_instance);
 }
 
+static void RefuseWhileOn(ClientContext &context, const Value &parameter, const char *other, const char *message) {
+	bool on = false;
+	if (!parameter.IsNull() && BooleanValue::Get(parameter) && context.TryGetCurrentSetting(Identifier(other), on) &&
+	    on) {
+		throw InvalidInputException(message);
+	}
+}
+
+static void SetEnableReplacements(ClientContext &context, SetScope, Value &parameter) {
+	RefuseWhileOn(context, parameter, "python_defer_relation_binds",
+	              "python_enable_replacements cannot be turned on while python_defer_relation_binds is on, since a "
+	              "relation step bound when its columns are first read would read the Python variables in scope "
+	              "there; turn python_defer_relation_binds off first");
+}
+
+static constexpr const char *DEFER_NEEDS_NO_REPLACEMENTS =
+    "python_defer_relation_binds needs python_enable_replacements = false, since a relation step bound when its "
+    "columns are first read would read the Python variables in scope there; read Python objects with from_df(), "
+    "from_arrow() or a template string instead";
+
+static void SetDeferRelationBinds(ClientContext &context, SetScope, Value &parameter) {
+	RefuseWhileOn(context, parameter, "python_enable_replacements", DEFER_NEEDS_NO_REPLACEMENTS);
+}
+
+static bool ConfiguredBool(const DBConfig &config, const identifier_map_t<Value> &options, const char *name) {
+	auto entry = options.find(Identifier(name));
+	if (entry != options.end()) {
+		return BooleanValue::Get(entry->second.DefaultCastAs(LogicalType::BOOLEAN));
+	}
+	ExtensionOption option;
+	config.TryGetExtensionOption(Identifier(name), option);
+	return BooleanValue::Get(option.default_value);
+}
+
 static std::shared_ptr<DuckDBPyConnection> FetchOrCreateInstance(const string &database_path, DBConfig &config) {
 	auto res = std::make_shared<DuckDBPyConnection>();
 	bool cache_instance = database_path != ":memory:" && !database_path.empty();
@@ -1731,7 +1765,11 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Connect(const nb::object
 	                          LogicalType::UBIGINT, Value::UBIGINT(1000));
 	config.AddExtensionOption("python_enable_replacements",
 	                          "Whether variables visible to the current stack should be used for replacement scans.",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true), SetEnableReplacements);
+	config.AddExtensionOption("python_defer_relation_binds",
+	                          "Whether a relation step binds when its columns are first read "
+	                          "rather than when it is built; only with python_enable_replacements off.",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), SetDeferRelationBinds);
 	config.AddExtensionOption(
 	    "python_scan_all_frames",
 	    "If set, restores the old behavior of scanning all preceding frames to locate the referenced variable.",
@@ -1740,6 +1778,10 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Connect(const nb::object
 		config_dict["duckdb_api"] = Value("python/" + DuckDBPyConnection::FormattedPythonVersion());
 	} else {
 		config_dict["duckdb_api"] = Value("python/" + DuckDBPyConnection::FormattedPythonVersion() + " jupyter");
+	}
+	if (ConfiguredBool(config, config_dict, "python_defer_relation_binds") &&
+	    ConfiguredBool(config, config_dict, "python_enable_replacements")) {
+		throw InvalidInputException(DEFER_NEEDS_NO_REPLACEMENTS);
 	}
 	config.SetOptionsByName(config_dict);
 
