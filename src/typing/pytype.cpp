@@ -1,5 +1,6 @@
 #include "duckdb_python/pytype.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/type_manager.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -410,7 +411,21 @@ LogicalType DuckDBPyType::ParseTypeName(ClientContext &context, const string &na
 		// An error thrown through RunFunctionInTransaction invalidates the caller's transaction, so the refusal is
 		// caught inside and thrown after
 		try {
-			type = TransformStringToLogicalType(name, context);
+			if (context.IsConnected()) {
+				// CONNECT routes the context parser to the remote catalog. Parse built-in types locally instead.
+				auto builtin_name = name;
+				StringUtil::Trim(builtin_name);
+				if (builtin_name.empty()) {
+					throw InvalidInputException("Expected a non-empty type name");
+				}
+				if (StringUtil::CIEquals(builtin_name, "null")) {
+					type = LogicalType::SQLNULL;
+				} else {
+					type = TypeManager::Get(context).ParseLogicalType(builtin_name);
+				}
+			} else {
+				type = TransformStringToLogicalType(name, context);
+			}
 		} catch (std::exception &ex) {
 			ErrorData error(ex);
 			if (Exception::InvalidatesDatabase(error.Type())) {

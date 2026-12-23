@@ -148,30 +148,17 @@ def require():
         # Paths to search for extensions
 
         build = Path(__file__).parent.parent / "build"
-        extension = "extension/*/*.duckdb_extension"
+        directories = [build / "release" / "extension", build / "debug" / "extension"]
+        if env_path := os.getenv("DUCKDB_PYTHON_TEST_EXTENSION_PATH"):
+            directories.append(Path(env_path))
 
-        extension_search_patterns = [
-            build / "release" / extension,
-            build / "debug" / extension,
-        ]
-
-        # DUCKDB_PYTHON_TEST_EXTENSION_PATH can be used to add a path for the extension test to search for extensions
-        if "DUCKDB_PYTHON_TEST_EXTENSION_PATH" in os.environ:
-            env_extension_path = os.getenv("DUCKDB_PYTHON_TEST_EXTENSION_PATH")
-            env_extension_path = env_extension_path.rstrip("/")
-            extension_search_patterns.append(env_extension_path + "/*/*.duckdb_extension")
-            extension_search_patterns.append(env_extension_path + "/*.duckdb_extension")
-
-        extension_paths_found = []
-        for pattern in extension_search_patterns:
-            extension_paths_found.extend(list(Path(pattern).resolve().glob("*")))
-
-        for path in extension_paths_found:
-            print(path)
-            if path.endswith(extension_name + ".duckdb_extension"):
-                conn = duckdb.connect(db_name, config={"allow_unsigned_extensions": "true"})
-                conn.execute(f"LOAD '{path}'")
-                return conn
+        filename = f"{extension_name}.duckdb_extension"
+        for directory in directories:
+            for path in (directory / filename, *directory.glob(f"*/{filename}")):
+                if path.is_file():
+                    conn = duckdb.connect(db_name, config={"allow_unsigned_extensions": "true"})
+                    conn.execute(f"LOAD '{path}'")
+                    return conn
         pytest.skip(f"could not load {extension_name}")
 
     return _require
