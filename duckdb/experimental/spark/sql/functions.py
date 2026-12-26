@@ -6602,7 +6602,20 @@ def reverse(col: "ColumnOrName") -> Column:
     >>> df.select(reverse(df.data).alias("r")).collect()
     [Row(r=[3, 1, 2]), Row(r=[1]), Row(r=[])]
     """  # noqa: D205, D415
-    return _invoke_function("reverse", _to_column_expr(col))
+    # Spark reads a NULL literal as a string.
+    expr = _to_column_expr(col).cast(VARCHAR) if _is_null_literal(col) else _to_column_expr(col)
+    # DuckDB's reverse takes only text and binds both branches of a CASE, so each branch casts to the input's type
+    # and only the one for that type runs.
+    as_list = FunctionExpression(
+        "cast_to_type",
+        expr,
+        FunctionExpression("list_value", FunctionExpression("list_extract", expr, ConstantExpression(1))),
+    )
+    string = FunctionExpression("cast_to_type", FunctionExpression("reverse", expr.cast(VARCHAR)), expr)
+    array = FunctionExpression("cast_to_type", FunctionExpression("list_reverse", as_list), expr)
+    return Column(
+        CaseExpression(FunctionExpression("typeof", expr) == ConstantExpression("VARCHAR"), string).otherwise(array)
+    )
 
 
 def concat(*cols: "ColumnOrName") -> Column:
