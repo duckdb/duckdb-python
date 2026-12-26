@@ -240,6 +240,13 @@ class TestSparkFunctionsArray:
         else:
             assert name == "array_sort(data)"
 
+    def test_reverse(self, spark):
+        df = spark.createDataFrame([([2, 1, 3],), ([1],), ([],), (None,)], ["data"])
+
+        res = df.select(sf.reverse(df.data).alias("r")).collect()
+        assert res == [Row(r=[3, 1, 2]), Row(r=[1]), Row(r=[]), Row(r=None)]
+        assert df.select(sf.reverse("data")).columns == ["reverse(data)"]
+
     def test_arrays_overlap(self, spark):
         df = spark.createDataFrame(
             [(["a", "b"], ["b", "c"]), (["a"], ["b", "c"]), ([None, "c"], ["a"]), ([None, "c"], [None])], ["x", "y"]
