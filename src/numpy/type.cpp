@@ -165,7 +165,7 @@ LogicalType NumpyToLogicalType(const NumpyType &col_type) {
 	}
 	case NumpyNullableType::DATETIME_NS: {
 		if (col_type.has_timezone) {
-			return LogicalType::TIMESTAMP_TZ;
+			return LogicalType::TIMESTAMP_TZ_NS;
 		}
 		return LogicalType::TIMESTAMP_NS;
 	}
