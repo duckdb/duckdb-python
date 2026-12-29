@@ -12,7 +12,7 @@ nb::object ToPyArrowSchema(const ArrowSchema &schema) {
 
 	auto pyarrow_lib_module = nb::module_::import_("pyarrow").attr("lib");
 	auto schema_import_func = pyarrow_lib_module.attr("Schema").attr("_import_from_c");
-	return schema_import_func(reinterpret_cast<uint64_t>(&schema));
+	return schema_import_func(reinterpret_cast<uintptr_t>(&schema));
 }
 
 nb::object ToArrowTable(const nb::list &batches, nb::object pyarrow_schema) {
@@ -37,7 +37,7 @@ void TransformDuckToArrowChunk(nb::object pyarrow_schema, ArrowArray &data, nb::
 	DUCKDB_PY_ASSERT_GIL_HELD();
 	auto pyarrow_lib_module = nb::module_::import_("pyarrow").attr("lib");
 	auto batch_import_func = pyarrow_lib_module.attr("RecordBatch").attr("_import_from_c");
-	batches.append(batch_import_func(reinterpret_cast<uint64_t>(&data), pyarrow_schema));
+	batches.append(batch_import_func(reinterpret_cast<uintptr_t>(&data), pyarrow_schema));
 }
 
 } // namespace duckdb

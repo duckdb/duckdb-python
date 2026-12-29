@@ -683,7 +683,7 @@ duckdb::pyarrow::RecordBatchReader DuckDBPyResult::ImportRecordBatchReader(Arrow
 	auto pyarrow_lib_module = nb::module_::import_("pyarrow").attr("lib");
 	auto record_batch_reader_func = pyarrow_lib_module.attr("RecordBatchReader").attr("_import_from_c");
 	ArrowArrayStreamGuard guard {FetchArrowArrayStream(rows_per_batch, prebuilt)};
-	nb::object record_batch_reader = record_batch_reader_func((uint64_t)&guard.stream); // NOLINT
+	nb::object record_batch_reader = record_batch_reader_func(reinterpret_cast<uintptr_t>(&guard.stream));
 	return nb::cast<duckdb::pyarrow::RecordBatchReader>(record_batch_reader);
 }
 
