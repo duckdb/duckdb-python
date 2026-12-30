@@ -327,6 +327,14 @@ def scan_of(con, query: str):
     return scan, filter_above
 
 
+def assert_rows_match_native(con, native: str, arrow: str, predicate: str) -> list:
+    """Assert that `predicate` selects the same ids from the Arrow-backed `arrow` as from the native table `native`."""
+    expected = con.execute(f"SELECT id FROM {native} WHERE {predicate} ORDER BY id").fetchall()
+    actual = con.execute(f"SELECT id FROM {arrow} WHERE {predicate} ORDER BY id").fetchall()
+    assert actual == expected, f"Mismatch for predicate {predicate!r}: {actual} != {expected}"
+    return actual
+
+
 def assert_query_keeps_filter_above(con, query: str) -> None:
     """The only Arrow scan of `query` takes no filter, and a FILTER operator above it applies the filter."""
     assert_plan_keeps_filter_above(explain_physical_plan(con, query))
