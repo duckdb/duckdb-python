@@ -821,7 +821,7 @@ def like(str: "ColumnOrName", pattern: "ColumnOrName", escapeChar: Optional["Col
         A string.
     pattern : :class:`~pyspark.sql.Column` or str
         A string. See the DuckDB documentation on like_escape for more information.
-    escape : :class:`~pyspark.sql.Column`
+    escapeChar : :class:`~pyspark.sql.Column`
         An character added since Spark 3.0. The default escape character is the '\'.
         If an escape character precedes a special symbol or another escape character, the
         following character is matched literally. It is invalid to escape any other character.
@@ -855,7 +855,7 @@ def ilike(str: "ColumnOrName", pattern: "ColumnOrName", escapeChar: Optional["Co
         A string.
     pattern : :class:`~pyspark.sql.Column` or str
         A string. See the DuckDB documentation on ilike_escape for more information.
-    escape : :class:`~pyspark.sql.Column`
+    escapeChar : :class:`~pyspark.sql.Column`
         An character added since Spark 3.0. The default escape character is the '\'.
         If an escape character precedes a special symbol or another escape character, the
         following character is matched literally. It is invalid to escape any other character.
@@ -1485,8 +1485,6 @@ def any_value(col: "ColumnOrName") -> Column:
     ----------
     col : :class:`~pyspark.sql.Column` or str
         target column to work on.
-    ignorenulls : :class:`~pyspark.sql.Column` or bool
-        if first value is null then look for first non-null value.
 
     Returns:
     -------
@@ -1495,13 +1493,13 @@ def any_value(col: "ColumnOrName") -> Column:
 
     Examples:
     --------
+    PySpark's ``ignoreNulls`` argument is not accepted here.
+
     >>> df = spark.createDataFrame(
     ...     [(None, 1), ("a", 2), ("a", 3), ("b", 8), ("b", 2)], ["c1", "c2"]
     ... )
     >>> df.select(any_value("c1"), any_value("c2")).collect()
     [Row(any_value(c1)=None, any_value(c2)=1)]
-    >>> df.select(any_value("c1", True), any_value("c2", True)).collect()
-    [Row(any_value(c1)='a', any_value(c2)=1)]
     """
     return _invoke_aggregate_over_columns("first", col)
 
@@ -3169,7 +3167,7 @@ def greatest(*cols: "ColumnOrName") -> Column:
 
     Parameters
     ----------
-    col : :class:`~pyspark.sql.Column` or str
+    cols : :class:`~pyspark.sql.Column` or str
         columns to check for gratest value.
 
     Returns:
@@ -6263,7 +6261,7 @@ def substr(str: "ColumnOrName", pos: "ColumnOrName", len: Optional["ColumnOrName
 
     Parameters
     ----------
-    src : :class:`~pyspark.sql.Column` or str
+    str : :class:`~pyspark.sql.Column` or str
         A column of string.
     pos : :class:`~pyspark.sql.Column` or str
         A column of string, the substring of `str` that starts at `pos`.
