@@ -181,6 +181,32 @@ class TestsSparkFunctionsDate:
         res = df.select(F.weekday(df.dt.cast("date")).alias("day")).collect()
         assert res == [Row(day=2)]
 
+    def test_date_parts_of_string_column(self, spark):
+        df = spark.createDataFrame([("2015-04-08",), ("2016-12-31 23:30:00",)], ["dt"])
+        res = df.select(
+            F.year("dt").alias("year"),
+            F.quarter("dt").alias("quarter"),
+            F.month("dt").alias("month"),
+            F.dayofmonth("dt").alias("day"),
+            F.dayofweek("dt").alias("dow"),
+            F.dayofyear("dt").alias("doy"),
+            F.weekofyear("dt").alias("week"),
+            F.weekday("dt").alias("weekday"),
+            F.last_day("dt").alias("last"),
+        ).collect()
+        assert res == [
+            Row(year=2015, quarter=2, month=4, day=8, dow=4, doy=98, week=15, weekday=2, last=date(2015, 4, 30)),
+            Row(year=2016, quarter=4, month=12, day=31, dow=7, doy=366, week=52, weekday=5, last=date(2016, 12, 31)),
+        ]
+
+    def test_date_parts_of_string_match_date_column(self, spark):
+        df = spark.createDataFrame([("2024-02-29",)], ["s"]).withColumn("d", col("s").cast("date"))
+        parts = [F.year, F.quarter, F.month, F.dayofmonth, F.dayofweek, F.dayofyear, F.weekofyear, F.weekday]
+        res = df.select(
+            *[f("s").alias(f"s{i}") for i, f in enumerate(parts)], *[f("d").alias(f"d{i}") for i, f in enumerate(parts)]
+        ).collect()[0]
+        assert [res[f"s{i}"] for i in range(len(parts))] == [res[f"d{i}"] for i in range(len(parts))]
+
     def test_to_date(self, spark):
         df = spark.createDataFrame([("1997-02-28 10:30:00",)], ["t"])
         res = df.select(F.to_date(df.t).alias("date")).collect()

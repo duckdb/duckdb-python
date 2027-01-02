@@ -21,7 +21,7 @@ from duckdb import (
 if TYPE_CHECKING:
     from .dataframe import DataFrame
 
-from duckdb.sqltypes import BIGINT, DOUBLE, INTEGER, VARCHAR, DuckDBPyType
+from duckdb.sqltypes import BIGINT, DOUBLE, INTEGER, TIMESTAMP, VARCHAR, DuckDBPyType
 
 from ..errors import AnalysisException, IllegalArgumentException, PySparkTypeError, PySparkValueError
 from ..exception import ContributionsAcceptedError
@@ -213,6 +213,16 @@ def _invoke_function(function: str, *arguments) -> Column:
 def _result_type(column: Column, duckdb_type: DuckDBPyType) -> Column:
     """Give a result the type Spark gives it, where DuckDB's function returns a wider or different type."""
     return Column(column.expr.cast(duckdb_type))
+
+
+def _as_timestamp(col: "ColumnOrName") -> Column:
+    """``col`` as a TIMESTAMP, the way Spark casts a string input of a date part function implicitly.
+
+    DuckDB has no VARCHAR overload of ``year``, ``month`` and the other date part functions, so a
+    column of date strings, which Spark accepts, fails to bind. DATE, TIMESTAMP and TIMESTAMPTZ inputs
+    give the same result after the cast.
+    """
+    return Column(_to_column_expr(col).cast(TIMESTAMP))
 
 
 def _rounded_to_integral(function: str, col: "ColumnOrName") -> Column:
@@ -2082,7 +2092,7 @@ def last_day(date: "ColumnOrName") -> Column:
     >>> df.select(last_day(df.d).alias("date")).collect()
     [Row(date=datetime.date(1997, 2, 28))]
     """
-    return _invoke_function("last_day", _to_column_expr(date))
+    return _invoke_function("last_day", _as_timestamp(date).expr)
 
 
 def sqrt(col: "ColumnOrName") -> Column:
@@ -4142,7 +4152,7 @@ def year(col: "ColumnOrName") -> Column:
     >>> df.select(year("dt").alias("year")).collect()
     [Row(year=2015)]
     """
-    return _result_type(_invoke_function_over_columns("year", col), INTEGER)
+    return _result_type(_invoke_function_over_columns("year", _as_timestamp(col)), INTEGER)
 
 
 def quarter(col: "ColumnOrName") -> Column:
@@ -4169,7 +4179,7 @@ def quarter(col: "ColumnOrName") -> Column:
     >>> df.select(quarter("dt").alias("quarter")).collect()
     [Row(quarter=2)]
     """
-    return _result_type(_invoke_function_over_columns("quarter", col), INTEGER)
+    return _result_type(_invoke_function_over_columns("quarter", _as_timestamp(col)), INTEGER)
 
 
 def month(col: "ColumnOrName") -> Column:
@@ -4196,7 +4206,7 @@ def month(col: "ColumnOrName") -> Column:
     >>> df.select(month("dt").alias("month")).collect()
     [Row(month=4)]
     """
-    return _result_type(_invoke_function_over_columns("month", col), INTEGER)
+    return _result_type(_invoke_function_over_columns("month", _as_timestamp(col)), INTEGER)
 
 
 def dayofweek(col: "ColumnOrName") -> Column:
@@ -4224,7 +4234,7 @@ def dayofweek(col: "ColumnOrName") -> Column:
     >>> df.select(dayofweek("dt").alias("day")).collect()
     [Row(day=4)]
     """  # noqa: D205
-    return _result_type(_invoke_function_over_columns("dayofweek", col) + lit(1), INTEGER)
+    return _result_type(_invoke_function_over_columns("dayofweek", _as_timestamp(col)) + lit(1), INTEGER)
 
 
 def day(col: "ColumnOrName") -> Column:
@@ -4248,7 +4258,7 @@ def day(col: "ColumnOrName") -> Column:
     >>> df.select(day("dt").alias("day")).collect()
     [Row(day=8)]
     """
-    return _result_type(_invoke_function_over_columns("day", col), INTEGER)
+    return _result_type(_invoke_function_over_columns("day", _as_timestamp(col)), INTEGER)
 
 
 def dayofmonth(col: "ColumnOrName") -> Column:
@@ -4302,7 +4312,7 @@ def dayofyear(col: "ColumnOrName") -> Column:
     >>> df.select(dayofyear("dt").alias("day")).collect()
     [Row(day=98)]
     """
-    return _result_type(_invoke_function_over_columns("dayofyear", col), INTEGER)
+    return _result_type(_invoke_function_over_columns("dayofyear", _as_timestamp(col)), INTEGER)
 
 
 def hour(col: "ColumnOrName") -> Column:
@@ -4415,7 +4425,7 @@ def weekofyear(col: "ColumnOrName") -> Column:
     >>> df.select(weekofyear(df.dt).alias("week")).collect()
     [Row(week=15)]
     """  # noqa: D205
-    return _result_type(_invoke_function_over_columns("weekofyear", col), INTEGER)
+    return _result_type(_invoke_function_over_columns("weekofyear", _as_timestamp(col)), INTEGER)
 
 
 def cos(col: "ColumnOrName") -> Column:
@@ -5871,7 +5881,7 @@ def weekday(col: "ColumnOrName") -> Column:
     |  2|
     +---+
     """
-    return _result_type(_invoke_function_over_columns("isodow", col) - 1, INTEGER)
+    return _result_type(_invoke_function_over_columns("isodow", _as_timestamp(col)) - 1, INTEGER)
 
 
 def zeroifnull(col: "ColumnOrName") -> Column:
